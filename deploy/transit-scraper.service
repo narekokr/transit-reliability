@@ -1,0 +1,31 @@
+# Keeps the VBB scraper running continuously.
+#
+# This matters for correctness, not just uptime: the feed publishes each trip's
+# schedule up to ~24h ahead, and a row only becomes a real observation once the
+# vehicle passes the stop and the scraper is there to capture it. Every minute
+# the scraper is down is a block of trips permanently frozen as predictions.
+#
+# Install:
+#   sudo cp deploy/transit-scraper.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now transit-scraper
+# Watch:
+#   journalctl -u transit-scraper -f
+
+[Unit]
+Description=VBB GTFS-RT scraper -> PostgreSQL
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=narek
+WorkingDirectory=/home/narek/Desktop/FUB/Thesis
+ExecStart=/home/narek/miniconda3/envs/Thesis/bin/python3 -u /home/narek/Desktop/FUB/Thesis/scraper_db.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

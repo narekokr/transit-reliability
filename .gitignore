@@ -1,0 +1,26 @@
+# Feed data: large, re-downloadable, and not source.
+# NOTE: feeds/ is the exception to "re-downloadable" — publishers overwrite
+# their static feeds and old versions disappear (that is how the Sep 17 data
+# lost its schedule join). It is still wrong for git at 1.2 GB; back it up
+# separately.
+feeds/
+gtfs_data/
+gtfs_nl/
+*.zip
+
+# Raw protobuf dump used by the early scrape.py experiments
+/data
+
+# Generated output
+dashboard.html
+dashboard_amsterdam.html
+logs/
+
+# Local environment
+__pycache__/
+*.pyc
+.venv/
+.idea/
+
+# Secrets: .env is local, .env.example is the committed template
+.env

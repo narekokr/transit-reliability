@@ -1,0 +1,100 @@
+# Transit Reliability Database — Master's Thesis
+
+## What This Is
+A master's thesis project building a unified PostgreSQL database that ingests real-time public transit data from Berlin and Amsterdam, harmonizes it into one schema, and serves reliability metrics through a web app.
+
+**Student:** [Name]
+**University:** Freie Universität Berlin, AGDB group
+**Supervisor:** Prof. Dr. Agnès Voisard (databases professor)
+**Duration:** 6 months
+
+## Research Question
+"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs in schema design, data quality, and query performance when using it to compare transit reliability across those cities?"
+
+## Key Constraints
+- **NO machine learning.** All analysis uses SQL and frequentist statistics. Every number traces to a query.
+- **Zero cost.** Oracle Cloud free VM, Supabase/Neon PostgreSQL, Vercel for frontend. €0/month.
+- **This is a databases thesis,** not a transit thesis. The transit domain is the application; schema design, query performance, and data quality are the contribution.
+
+## Data Sources
+- **Berlin (VBB):** GTFS-RT protobuf feed at `https://production.gtfsrt.vbb.de/data` — needs User-Agent header or returns 403. Bulk dump of all trip updates every ~30s. CC-BY 4.0.
+- **Amsterdam (OVapi):** GTFS feed at `https://ovapi.nl/`. Different publisher and update pattern.
+- **Static GTFS (Berlin):** Downloaded from `http://vbb.de/vbbgtfs`, loaded into tables: agencies, routes, stops, trips, stop_times, calendar, calendar_dates.
+
+## Tech Stack
+- **Database:** PostgreSQL 17 + PostGIS + TimescaleDB (later)
+- **DB access:** user `postgres`, password `postgres`, database `transitdb`, localhost:5432
+- **Scraper:** Python (gtfs-realtime-bindings, requests, psycopg2)
+- **Frontend:** React (later)
+- **Hosting:** Oracle Cloud Always Free VM (later)
+
+## Database Schema
+Core table is `stop_events` — one row per observed vehicle-stop interaction:
+- `city, trip_id, route_id, stop_id, stop_sequence, start_date`
+- `arrival_delay, departure_delay` (seconds, from GTFS-RT)
+- `arrival_time, departure_time` (actual timestamps)
+- `recorded_at` (when we scraped it)
+- Dedup index: `UNIQUE (city, start_date, trip_id, stop_id)` — ON CONFLICT updates to latest observation
+
+Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calendar_dates`, `agencies`
+
+## Three Reliability Metrics (to implement as materialized views)
+1. **Buffer Time Index (BTI):** P95 / median travel time per route. Computed via `PERCENTILE_CONT` window functions. BTI of 1.0 = perfectly reliable. Above 1.5 = problematic.
+2. **Excess Wait Time (EWT):** Extra waiting caused by headway irregularity, derived from headway variance. For high-frequency lines only (headway ≤ 10 min).
+3. **Transfer Survival Rate (TSR):** Probability of making a specific transfer. Based on Liu et al.'s RoMT framework. Computed as a conditional join on two stop_events at the same station within a time window. TSR = 1 − RoMT.
+
+## Evaluation Plan
+1. **Schema-on-write vs schema-on-read:** Implement both, benchmark same 5 queries, compare ingestion throughput and query latency.
+2. **Data quality scorecard:** Observation completeness, anomaly rate, API uptime — per city.
+3. **Query performance:** BTI/EWT/TSR queries under 4 conditions (no index, B-tree, composite index, materialized view) at 1/2/3 months of data.
+4. **User scenarios:** 5 real transfer scenarios tested against the Transfer Checker.
+
+## Key Papers
+
+### Liu et al. (2020) — "Measuring risk of missing transfers in public transit systems"
+- Defines RoMT (Risk of Missing Transfer) = empirical probability of missing a connection
+- Defines ATTP (Average Total Time Penalty) = extra minutes wasted
+- Classifies transfers: Good (DD=0, caught intended bus), Bad (DD>0, missed it), Ugly (DD<0, caught earlier delayed bus)
+- Single city (Columbus, Ohio), GTFS + APC data
+- Proposed showing RoMT to users in transit apps as future work — **we're building that**
+- Our TSR = 1 − RoMT
+
+### Wu et al. (2022) — "A GTFS data acquisition and processing framework"
+- Built a GTFS-RT ingestion pipeline for Sydney trains
+- Pipeline: poll API every 10-30s → deduplicate by keeping last obs per trip+stop → fuse with static GTFS by joining on trip_id + stop_id + date → derive columns (actual arrival = scheduled + delay)
+- Data quality issues: ghost vehicles, negative running times, duplicates
+- They go LSTM at the end (we don't — we stay in SQL)
+- **Our pipeline is based on their approach, extended to two heterogeneous sources**
+
+### Kleppmann (2017) — Designing Data-Intensive Applications
+- Chapters 2-4: data models, encoding (protobuf vs JSON), storage engines, schema-on-write vs schema-on-read
+- Chapter 11: stream processing
+- **Theoretical backbone for our database design decisions**
+
+### Cats, Yap, van Oort (2016) — "Exposing the role of exposure: Public transport network risk analysis"
+- Network-level transit risk framework
+- Defines reliability layers: schedule adherence, headway regularity, perceived wait
+- **Broader academic context for why reliability measurement matters**
+
+## Current Status
+- [x] PostgreSQL 17 + PostGIS installed
+- [x] Schema created (schema.sql)
+- [x] Static GTFS loaded for Berlin
+- [x] Scraper running and collecting real-time data into stop_events
+- [ ] Explore collected data, verify static-to-realtime joins
+- [ ] Add Amsterdam (OVapi) scraper
+- [ ] Materialized views for BTI, EWT, TSR
+- [ ] Data quality checks (ghost buses, anomalies)
+- [ ] React frontend
+- [ ] Evaluation benchmarks
+
+## File Structure
+- `schema.sql` — database schema
+- `load_gtfs.py` — loads static GTFS CSVs into PostgreSQL
+- `scraper_db.py` — real-time scraper, writes to stop_events
+- `scraper.py` — original print-only scraper for testing
+
+## Reference Papers (PDFs)
+Located in `references/` folder:
+- `references/1-s2.0-S2046043022000090-main.pdf`
+- `references/Transfer_Risk.pdf`

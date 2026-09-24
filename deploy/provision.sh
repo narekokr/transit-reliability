@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Provision a fresh Ubuntu VM to collect transit data.
+#
+#   git clone <repo> ~/Thesis && cd ~/Thesis && sudo bash deploy/provision.sh
+#
+# Idempotent: safe to re-run. Installs PostgreSQL 17 with PostGIS, builds the
+# schema from schema.sql plus every migration in order, installs both scrapers
+# as systemd services, and schedules the hourly static refresh and the nightly
+# prune.
+#
+# It does NOT migrate existing data. Collection starts clean on this machine.
+#
+# Assumes Ubuntu 24.04. PostgreSQL 17 comes from the PGDG repo because Ubuntu
+# ships 16, and the local development database is 17.7 — matching avoids
+# dump/restore surprises later.
+
+set -euo pipefail
+
+APP_USER="${SUDO_USER:-$(id -un)}"
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DB_NAME="transitdb"
+DB_USER="postgres"
+# Generated once and written to .env, rather than shipping a known password to
+# a machine with a public IP. Re-running provision.sh reuses what .env holds.
+if [[ -f "$APP_DIR/.env" ]] && grep -q '^PGPASSWORD=' "$APP_DIR/.env"; then
+  DB_PASS="$(grep '^PGPASSWORD=' "$APP_DIR/.env" | cut -d= -f2-)"
+else
+  DB_PASS="$(openssl rand -hex 16)"
+fi
+VENV="$APP_DIR/.venv"
+PY="$VENV/bin/python3"
+
+log() { echo -e "\n=== $* ==="; }
+
+if [[ $EUID -ne 0 ]]; then
+  echo "run with sudo: sudo bash deploy/provision.sh" >&2
+  exit 1
+fi
+
+log "Packages"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq curl ca-certificates gnupg lsb-release python3-venv \
+                      python3-pip unzip cron ufw
+
+if [[ ! -f /etc/apt/sources.list.d/pgdg.list ]]; then
+  install -d /usr/share/postgresql-common/pgdg
+  curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+  echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+    > /etc/apt/sources.list.d/pgdg.list
+  apt-get update -qq
+fi
+apt-get install -y -qq postgresql-17 postgresql-17-postgis-3
+systemctl enable --now postgresql
+
+log "Configuration"
+if [[ ! -f "$APP_DIR/.env" ]]; then
+  cat > "$APP_DIR/.env" <<ENVEOF
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=$DB_NAME
+PGUSER=$DB_USER
+PGPASSWORD=$DB_PASS
+# Both publishers ask for a contact address; VBB returns 403 without one.
+CONTACT_EMAIL=${CONTACT_EMAIL:-}
+ENVEOF
+  echo "wrote $APP_DIR/.env"
+else
+  echo ".env already present, leaving it alone"
+fi
+chown "$APP_USER" "$APP_DIR/.env"; chmod 600 "$APP_DIR/.env"
+
+log "Database"
+sudo -u postgres psql -tAc "ALTER USER $DB_USER WITH PASSWORD '$DB_PASS';" >/dev/null
+if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='$DB_NAME'" | grep -q 1; then
+  sudo -u postgres createdb "$DB_NAME"
+  echo "created $DB_NAME"
+else
+  echo "$DB_NAME already exists, leaving it alone"
+fi
+
+log "Schema"
+# schema.sql is the original single-city schema; the migrations then add the
+# city dimension, derived columns, the transfer scaffolding and the trip-level
+# cancellation flag. Running them in filename order reproduces the current
+# database exactly. Each is written to be re-runnable.
+export PGPASSWORD="$DB_PASS"
+run_sql() { psql -v ON_ERROR_STOP=1 -q -U "$DB_USER" -h localhost -d "$DB_NAME" -f "$1"; }
+run_sql "$APP_DIR/schema.sql"
+for f in "$APP_DIR"/migrations/*.sql; do
+  echo "  applying $(basename "$f")"
+  run_sql "$f"
+done
+
+log "Python environment"
+sudo -u "$APP_USER" python3 -m venv "$VENV" 2>/dev/null || true
+sudo -u "$APP_USER" "$VENV/bin/pip" install -q --upgrade pip
+sudo -u "$APP_USER" "$VENV/bin/pip" install -q \
+     gtfs-realtime-bindings requests psycopg2-binary
+
+log "Static GTFS"
+# refresh_static.py downloads whatever each publisher currently serves and
+# loads it. The scrapers need routes present before they can filter, so this
+# runs before they start.
+sudo -u "$APP_USER" env HOME="/home/$APP_USER" "$PY" "$APP_DIR/refresh_static.py"
+
+log "Services"
+sed -e "s|^User=.*|User=$APP_USER|" \
+    -e "s|^WorkingDirectory=.*|WorkingDirectory=$APP_DIR|" \
+    -e "s|^ExecStart=.*|ExecStart=$PY -u $APP_DIR/scraper_db.py --city %i|" \
+    "$APP_DIR/deploy/transit-scraper@.service" \
+    > /etc/systemd/system/transit-scraper@.service
+systemctl daemon-reload
+systemctl enable --now transit-scraper@berlin transit-scraper@amsterdam
+
+log "Scheduled jobs"
+mkdir -p "$APP_DIR/logs"; chown "$APP_USER" "$APP_DIR/logs"
+CRON_REFRESH="17 * * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_static.lock $PY refresh_static.py >> $APP_DIR/logs/refresh_static.log 2>&1"
+CRON_PRUNE="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_prune.lock $PY prune.py >> $APP_DIR/logs/prune.log 2>&1"
+# Replace any previous copies of our lines, keep everything else the user has.
+( sudo -u "$APP_USER" crontab -l 2>/dev/null | grep -v -e refresh_static.py -e prune.py
+  echo "$CRON_REFRESH"; echo "$CRON_PRUNE" ) | sudo -u "$APP_USER" crontab -
+
+log "Firewall"
+# Postgres is never exposed; reach it from your laptop over an SSH tunnel:
+#   ssh -L 5432:localhost:5432 <user>@<vm-ip>
+ufw allow OpenSSH >/dev/null
+ufw --force enable >/dev/null
+ufw status | head -5
+
+log "Done"
+systemctl --no-pager --lines=3 status 'transit-scraper@*' || true
+echo
+echo "Check collection in a minute with:"
+echo "  psql -U postgres -d $DB_NAME -c \"SELECT city, count(*), max(started_at) FROM ingestion_runs GROUP BY 1;\""
