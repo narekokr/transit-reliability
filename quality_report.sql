@@ -34,7 +34,7 @@ FROM calendar;
 \echo '### 4. STATIC<->REALTIME JOIN RATE (drops when static GTFS goes stale) ###'
 SELECT
     COUNT(*)                                                        AS rows,
-    ROUND(100.0*COUNT(*) FILTER (WHERE joined_to_static)/COUNT(*),2) AS pct_joined
+    ROUND(100.0*COUNT(*) FILTER (WHERE joined_to_static)/NULLIF(COUNT(*),0),2) AS pct_joined
 FROM v_stop_events_clean
 WHERE recorded_at > now() - interval '24 hours';
 
@@ -43,7 +43,7 @@ WHERE recorded_at > now() - interval '24 hours';
 SELECT
     COUNT(*) FILTER (WHERE is_observed)     AS observations,
     COUNT(*) FILTER (WHERE NOT is_observed) AS still_predictions,
-    ROUND(100.0*COUNT(*) FILTER (WHERE is_observed)/COUNT(*),1) AS pct_observed
+    ROUND(100.0*COUNT(*) FILTER (WHERE is_observed)/NULLIF(COUNT(*),0),1) AS pct_observed
 FROM v_stop_events_clean
 WHERE recorded_at > now() - interval '24 hours';
 
