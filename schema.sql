@@ -37,8 +37,11 @@ CREATE TABLE IF NOT EXISTS stops (
     location_type INTEGER DEFAULT 0,
     parent_station TEXT
 );
--- Add a geometry column for PostGIS spatial queries
-SELECT AddGeometryColumn('stops', 'geom', 4326, 'POINT', 2);
+-- Add a geometry column for PostGIS spatial queries.
+-- Plain ALTER rather than AddGeometryColumn(), which has no IF NOT EXISTS form
+-- and aborts on a re-run. Since PostGIS 2.0 geometry_columns is a view over the
+-- catalogs, so a typed column registers itself and needs no separate call.
+ALTER TABLE stops ADD COLUMN IF NOT EXISTS geom geometry(Point, 4326);
 
 CREATE TABLE IF NOT EXISTS trips (
     trip_id      TEXT PRIMARY KEY,

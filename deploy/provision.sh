@@ -87,12 +87,32 @@ log "Schema"
 # cancellation flag. Running them in filename order reproduces the current
 # database exactly. Each is written to be re-runnable.
 export PGPASSWORD="$DB_PASS"
-run_sql() { psql -v ON_ERROR_STOP=1 -q -U "$DB_USER" -h localhost -d "$DB_NAME" -f "$1"; }
-run_sql "$APP_DIR/schema.sql"
-for f in "$APP_DIR"/migrations/*.sql; do
-  echo "  applying $(basename "$f")"
-  run_sql "$f"
-done
+psql_q() { psql -v ON_ERROR_STOP=1 -q -U "$DB_USER" -h localhost -d "$DB_NAME" "$@"; }
+
+# Migrations are applied once and recorded. They were written incrementally
+# against a live database, so several are not safe to replay: 002 and 008 both
+# redefine v_stop_events_clean with a different column list, which CREATE OR
+# REPLACE VIEW refuses, and 006 adds named constraints that have no
+# IF NOT EXISTS form. Tracking what ran is simpler and safer than making every
+# historical migration replayable, and it means provision.sh can be re-run
+# after an interruption without wrecking an existing database.
+psql_q -c "CREATE TABLE IF NOT EXISTS schema_migrations (
+             filename   TEXT PRIMARY KEY,
+             applied_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+
+apply_once() {
+  local f="$1" name; name="$(basename "$f")"
+  if [[ -n "$(psql_q -tAc "SELECT 1 FROM schema_migrations WHERE filename='$name'")" ]]; then
+    echo "  skip    $name (already applied)"
+    return
+  fi
+  echo "  applying $name"
+  psql_q -f "$f"
+  psql_q -c "INSERT INTO schema_migrations (filename) VALUES ('$name')"
+}
+
+apply_once "$APP_DIR/schema.sql"
+for f in "$APP_DIR"/migrations/*.sql; do apply_once "$f"; done
 
 log "Python environment"
 sudo -u "$APP_USER" python3 -m venv "$VENV" 2>/dev/null || true
