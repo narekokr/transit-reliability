@@ -140,8 +140,18 @@ mkdir -p "$APP_DIR/logs"; chown "$APP_USER" "$APP_DIR/logs"
 CRON_REFRESH="17 * * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_static.lock $PY refresh_static.py >> $APP_DIR/logs/refresh_static.log 2>&1"
 CRON_PRUNE="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_prune.lock $PY prune.py >> $APP_DIR/logs/prune.log 2>&1"
 # Replace any previous copies of our lines, keep everything else the user has.
-( sudo -u "$APP_USER" crontab -l 2>/dev/null | grep -v -e refresh_static.py -e prune.py
-  echo "$CRON_REFRESH"; echo "$CRON_PRUNE" ) | sudo -u "$APP_USER" crontab -
+#
+# The `|| true` matters. On a machine with no crontab yet, `crontab -l` exits
+# 1, and grep then finds nothing and exits 1 too. Under `set -euo pipefail`
+# that killed the subshell before the echo lines ran, so crontab received an
+# empty stdin and installed an EMPTY crontab: no error, no jobs, and the
+# static feed silently never refreshed again.
+{ sudo -u "$APP_USER" crontab -l 2>/dev/null | grep -v -e refresh_static.py -e prune.py || true
+  echo "$CRON_REFRESH"; echo "$CRON_PRUNE" ; } | sudo -u "$APP_USER" crontab -
+
+systemctl enable --now cron
+echo "installed cron jobs:"
+sudo -u "$APP_USER" crontab -l
 
 log "Firewall"
 # Postgres is never exposed; reach it from your laptop over an SSH tunnel:
