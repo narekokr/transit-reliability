@@ -32,21 +32,50 @@ ROUTE_TYPES = {
 # name take precedence over public ones for the rest of the session, so this
 # scopes the whole dashboard to one city without touching each query. Without
 # it, a Berlin dashboard would silently blend in Amsterdam once both collect.
-SCOPED = ["stop_events", "ingestion_runs", "v_stop_events_clean",
-          "v_observations", "routes"]
-
-
-def scope_to_city(cur, city):
-    for name in SCOPED:
-        cur.execute(f"CREATE TEMP VIEW {name} AS "
-                    f"SELECT * FROM public.{name} WHERE city = %s", (city,))
-
 # ── palette ──────────────────────────────────────────────────────────────
 # Categorical slots 1-4 and the fixed status palette, per the reference
 # palette. Stacked segments use the adjacent pairlist, which these clear.
 SERIES = ["--series-1", "--series-2", "--series-3", "--series-4"]
 STATUS = {"good": "--status-good", "warning": "--status-warning",
           "serious": "--status-serious", "critical": "--status-critical"}
+
+SCOPED_PLAIN = ["ingestion_runs", "routes"]
+
+
+def scope_to_city(cur, city, days=None):
+    """Materialise this city's slice once, then point the view names at it.
+
+    Every query in build() reads these names unqualified, so temp objects of
+    the same name scope the whole report without rewriting a single query.
+
+    The materialising is the point. v_stop_events_clean joins every row against
+    the 11M-row schedule, and v_observations layers more work on top: one count
+    over three days of Berlin took 67 seconds on the VM, and the dashboard runs
+    about a dozen such queries. Doing the join once into a temp table turns a
+    thirteen-minute report into well under a minute, costs no permanent
+    storage, and leaves the scrapers their CPU.
+    """
+    window = (f" AND recorded_at > now() - interval '{int(days)} days'"
+              if days else "")
+
+    for name in SCOPED_PLAIN:
+        cur.execute(f"CREATE TEMP VIEW {name} AS "
+                    f"SELECT * FROM public.{name} WHERE city = %s", (city,))
+
+    cur.execute(f"CREATE TEMP TABLE stop_events AS SELECT * FROM public.stop_events "
+                f"WHERE city = %s{window}", (city,))
+
+    cur.execute(f"CREATE TEMP TABLE _clean AS SELECT * FROM public.v_stop_events_clean "
+                f"WHERE city = %s{window}", (city,))
+    cur.execute("CREATE INDEX ON _clean (route_id)")
+    cur.execute("CREATE INDEX ON _clean (start_date)")
+    cur.execute("ANALYZE _clean")
+
+    # Both names now resolve to the already-joined rows, so the filters that
+    # define an observation are a cheap scan rather than a re-join.
+    cur.execute("CREATE TEMP VIEW v_stop_events_clean AS SELECT * FROM _clean")
+    cur.execute("CREATE TEMP VIEW v_observations AS SELECT * FROM _clean "
+                "WHERE is_observed AND delay_source <> 'unknown'")
 
 
 def q1(cur, sql, params=None):
@@ -117,11 +146,18 @@ def _nice_ceiling(v):
     return int(10 * e)
 
 
-def vbars(items, height=210, var="--series-1"):
+def vbars(items, height=210, var="--series-1", log=False):
     """items: [(label, value, tip)] -> histogram. Single series, so no legend."""
     W, PAD_L, PAD_R, PAD_B, PAD_T = 1000, 56, 6, 26, 8
     raw = max((v for _, v, _ in items), default=1) or 1
     mx = _nice_ceiling(raw)
+    # A linear axis is useless here: the on-time bucket holds over half of all
+    # observations, so every late bucket renders as a flat line even when it
+    # holds tens of thousands of rows. Log keeps the tail legible; the axis is
+    # labelled so nobody reads the heights as proportional.
+    import math
+    scale = ((lambda v: math.log10(1 + v) / math.log10(1 + mx)) if log
+             else (lambda v: v / mx))
     n = len(items)
     span = W - PAD_L - PAD_R
     slot = span / n
@@ -131,16 +167,21 @@ def vbars(items, height=210, var="--series-1"):
 
     # recessive gridlines, drawn under the bars, with a value scale so the
     # reader can judge magnitude rather than only shape
-    for f in (0, 0.5, 1):
+    ticks = ([0, 1, 10, 100, 1000, 10_000, 100_000, 1_000_000]
+             if log else [0, mx * 0.5, mx])
+    for val in ticks:
+        if val > mx:
+            continue
+        f = scale(val)
         y = plot - (plot - PAD_T) * f
-        val = int(round(mx * f))
+        val = int(round(val))
         out.append(f'<line x1="{PAD_L}" y1="{y:.1f}" x2="{W - PAD_R}" y2="{y:.1f}" '
-                   f'class="{"axis" if f == 0 else "grid"}"/>')
+                   f'class="{"axis" if val == 0 else "grid"}"/>')
         out.append(f'<text x="{PAD_L - 8}" y="{y + 4:.1f}" class="tick" '
                    f'text-anchor="end">{val:,}</text>')
 
     for i, (label, val, tip) in enumerate(items):
-        h = (plot - PAD_T) * val / mx
+        h = (plot - PAD_T) * scale(val)
         x = PAD_L + i * slot + (slot - bw) / 2
         y = plot - h
         if h > 0:
@@ -306,7 +347,7 @@ JS = """
 """
 
 
-def build(cur, city, city_name):
+def build(cur, city, city_name, days=None):
     P = []                                   # page sections
     fmt = lambda n: f"{n:,}"
 
@@ -415,8 +456,12 @@ def build(cur, city, city_name):
     )
     P.append(card(
         "Delay distribution (minutes)",
-        "One bar per minute of arrival delay. " + res_note,
-        vbars(hitems),
+        "One bar per minute of arrival delay, on a logarithmic count axis. A "
+        "linear axis hides the story: the on-time bucket holds most of the "
+        "observations, so every late bucket flattens to nothing even when it "
+        "holds tens of thousands of arrivals. Bar heights are therefore not "
+        "proportional; read the gridlines. " + res_note,
+        vbars(hitems, log=True),
         (["Minute", "Observations"], [(l, fmt(v)) for l, v, _ in hitems])))
 
     # ── provenance ─────────────────────────────────────────────────────
@@ -434,6 +479,84 @@ def build(cur, city, city_name):
         "84.4% of rows where both existed and fell within 60 seconds on all of them.",
         stacked_bar(pv, height=36) + legend([(k, v) for k, _, v in pv]),
         (["Source", "Observations"], [(k, fmt(v)) for k, v, _ in pv])))
+
+    # ---- the tail --------------------------------------------------------
+    # This is where reliability actually lives. A median says nothing about
+    # whether a line is worth trusting; the probability of a bad trip does.
+    tail = q1(cur, """
+        SELECT count(*),
+               count(*) FILTER (WHERE delay_seconds >  180),
+               count(*) FILTER (WHERE delay_seconds >  300),
+               count(*) FILTER (WHERE delay_seconds >  600),
+               count(*) FILTER (WHERE delay_seconds > 1200),
+               max(delay_seconds)
+        FROM v_observations""")
+    n_obs = tail[0] or 1
+    tail_rows = [("more than 3 min late", tail[1]), ("more than 5 min late", tail[2]),
+                 ("more than 10 min late", tail[3]), ("more than 20 min late", tail[4])]
+    P.append(card(
+        "How often is it actually bad?",
+        "Exceedance rates across the whole city. The worst single arrival seen "
+        f"so far was {fmt(tail[5] or 0)} seconds late. These are the numbers a "
+        "passenger experiences as unreliability, and the ones the chart above "
+        "cannot show.",
+        hbars([(lab, v, f"{100.0*v/n_obs:.2f}%  ({fmt(v)})") for lab, v in tail_rows],
+              var="--status-critical"),
+        (["Threshold", "Arrivals", "Share"],
+         [(lab, fmt(v), f"{100.0*v/n_obs:.2f}%") for lab, v in tail_rows])))
+
+    # ---- worst lines, with a reproducibility check ------------------------
+    worst = qa(cur, """
+        WITH per_route AS (
+            SELECT o.route_id, r.route_short_name, r.route_type::int AS rt,
+                   count(*) AS n, count(DISTINCT o.start_date) AS days,
+                   percentile_cont(0.5)  WITHIN GROUP (ORDER BY o.delay_seconds)::int AS med,
+                   percentile_cont(0.95) WITHIN GROUP (ORDER BY o.delay_seconds)::int AS p95,
+                   round(100.0*count(*) FILTER (WHERE o.delay_seconds > 300)/count(*), 1) AS pct5
+            FROM v_observations o
+            JOIN routes r ON r.city = o.city AND r.route_id = o.route_id
+            GROUP BY 1, 2, 3 HAVING count(*) >= 500
+        ), per_day AS (
+            SELECT o.route_id, o.start_date,
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY o.delay_seconds) AS med
+            FROM v_observations o GROUP BY 1, 2 HAVING count(*) >= 30
+        ), halves AS (
+            SELECT route_id, ntile(2) OVER (PARTITION BY route_id ORDER BY start_date) AS half, med
+            FROM per_day
+        ), split AS (
+            SELECT route_id, count(*) AS days_used,
+                   avg(med) FILTER (WHERE half = 1) AS h1,
+                   avg(med) FILTER (WHERE half = 2) AS h2
+            FROM halves GROUP BY 1 HAVING count(*) >= 2
+        )
+        SELECT p.route_short_name, p.rt, p.n, p.days, p.med, p.p95, p.pct5,
+               CASE WHEN s.h1 IS NULL THEN 'too few days'
+                    WHEN abs(s.h1 - s.h2) <=  60 THEN 'consistent'
+                    WHEN abs(s.h1 - s.h2) <= 180 THEN 'shaky'
+                    ELSE 'not reproducible' END
+        FROM per_route p LEFT JOIN split s ON s.route_id = p.route_id
+        ORDER BY p.pct5 DESC LIMIT 15""")
+    if worst:
+        hdr = ("<div class='scroll'><table><thead><tr><th>Line</th><th>Mode</th>"
+               "<th>Obs</th><th>Days</th><th>Median</th><th>p95</th>"
+               "<th>&gt;5 min</th><th>Reproducible?</th></tr></thead><tbody>")
+        body_rows = []
+        for w in worst:
+            cells = [w[0] or "?", ROUTE_TYPES.get(w[1], str(w[1])), fmt(w[2]), str(w[3]),
+                     f"{w[4]}s", f"{w[5]}s", f"{w[6]}%", w[7]]
+            tds = "".join(
+                ("<td class='st st-bad'>" if c == "not reproducible" else "<td>")
+                + html.escape(str(c)) + "</td>" for c in cells)
+            body_rows.append("<tr>" + tds + "</tr>")
+        P.append(card(
+            "Worst lines, and whether to believe it",
+            "Ranked by how often an arrival is more than 5 minutes late, minimum "
+            "500 observations. The last column splits each line's service days in "
+            "two and compares the medians: a real pattern reproduces on days it "
+            "was not measured on, a single bad afternoon does not. Treat anything "
+            "not marked consistent as a lead rather than a finding.",
+            hdr + "".join(body_rows) + "</tbody></table></div>"))
+
 
     # ── mode mix ───────────────────────────────────────────────────────
     modes = qa(cur, """
@@ -509,7 +632,9 @@ def build(cur, city, city_name):
             f"<style>{CSS}</style>"
             '<div class="wrap"><header>'
             "<h1>Transit reliability database</h1>"
-            f'<p class="sub">{html.escape(city_name)} &middot; {fmt(raw_rows)} stop events collected '
+            f'<p class="sub">{html.escape(city_name)} &middot; '
+            + (f"last {days} days &middot; " if days else "all data &middot; ")
+            + f'{fmt(raw_rows)} stop events '
             f"&middot; generated {gen:%Y-%m-%d %H:%M %Z}</p></header>"
             + banner + "".join(P)
             + '<footer>Generated by dashboard.py from the local transitdb database. '
@@ -521,6 +646,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--open", action="store_true", help="open in the browser when done")
     ap.add_argument("--city", default="berlin")
+    ap.add_argument("--days", type=int, default=7,
+                    help="only include the last N days (0 = everything). "
+                         "Unbounded is slow on a small VM.")
     ap.add_argument("-o", "--out", help="default: dashboard.html for berlin, "
                                         "dashboard_<city>.html otherwise")
     args = ap.parse_args()
@@ -530,12 +658,18 @@ def main():
 
     conn = psycopg2.connect(DB_URL)
     cur = conn.cursor()
+    # Session-scoped only. The default 4MB spills every join between
+    # stop_events and the 11M-row schedule to disk, which on a 2-core VM turns
+    # a report into minutes of I/O. The timeout stops a runaway query from
+    # starving the scrapers.
+    cur.execute("SET work_mem = '64MB'")
+    cur.execute("SET statement_timeout = '180s'")
     cur.execute("SELECT full_name FROM cities WHERE city = %s", (args.city,))
     found = cur.fetchone()
     if not found:
         raise SystemExit(f"unknown city '{args.city}'")
-    scope_to_city(cur, args.city)
-    page = build(cur, args.city, found[0])
+    scope_to_city(cur, args.city, args.days or None)
+    page = build(cur, args.city, found[0], args.days or None)
     conn.close()
 
     with open(args.out, "w", encoding="utf-8") as f:
