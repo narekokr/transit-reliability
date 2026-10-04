@@ -24,3 +24,7 @@ __pycache__/
 
 # Secrets: .env is local, .env.example is the committed template
 .env
+
+# React app
+client/node_modules/
+client/dist/

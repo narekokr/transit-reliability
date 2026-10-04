@@ -1,0 +1,95 @@
+/* Palette mirrors dashboard.py so the UI and the report read as one system. */
+:root {
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e;
+  --muted: #898781; --grid: #e1e0d9; --axis: #c3c2b7; --ring: rgba(11,11,11,.10);
+  --series-1: #2a78d6;
+  --good: #0ca30c; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #fff; --ink-2: #c3c2b7;
+    --muted: #898781; --grid: #2c2c2a; --axis: #383835; --ring: rgba(255,255,255,.10);
+    --series-1: #3987e5;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #0d0d0d; --surface: #1a1a19; --ink: #fff; --ink-2: #c3c2b7;
+  --muted: #898781; --grid: #2c2c2a; --axis: #383835; --ring: rgba(255,255,255,.10);
+  --series-1: #3987e5;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--ink);
+  font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+header { margin-bottom: 22px; }
+h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -.02em; }
+h2 { font-size: 16px; margin: 0 0 14px; }
+h3 { font-size: 13px; margin: 22px 0 8px; color: var(--ink-2); font-weight: 600; }
+.sub { color: var(--ink-2); margin: 0; max-width: 62ch; }
+.muted { color: var(--muted); }
+.bad { color: var(--critical); }
+
+.cities { display: flex; gap: 8px; margin-top: 14px; }
+.cities button {
+  background: var(--surface); color: var(--ink-2); border: 1px solid var(--ring);
+  border-radius: 999px; padding: 6px 14px; cursor: pointer; font: inherit;
+}
+.cities button.on { color: var(--ink); border-color: var(--series-1); }
+
+.card {
+  background: var(--surface); border: 1px solid var(--ring); border-radius: 12px;
+  padding: 18px 20px; margin-bottom: 14px;
+}
+label { display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }
+input {
+  width: 100%; padding: 10px 12px; font: inherit; color: var(--ink);
+  background: var(--page); border: 1px solid var(--ring); border-radius: 8px;
+}
+input:focus { outline: 2px solid var(--series-1); outline-offset: 1px; }
+
+.results { list-style: none; margin: 10px 0 0; padding: 0; }
+.results button {
+  width: 100%; display: flex; justify-content: space-between; gap: 12px;
+  background: none; border: 0; border-top: 1px solid var(--grid);
+  padding: 9px 2px; cursor: pointer; font: inherit; color: var(--ink); text-align: left;
+}
+.results button:hover { background: color-mix(in srgb, var(--series-1) 8%, transparent); }
+
+.groups { display: flex; flex-direction: column; gap: 14px; }
+.from { font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.chip {
+  background: var(--page); border: 1px solid var(--ring); border-radius: 8px;
+  padding: 6px 10px; cursor: pointer; font: inherit; color: var(--ink);
+}
+.chip:hover { border-color: var(--series-1); }
+.chip.on { border-color: var(--series-1); background: color-mix(in srgb, var(--series-1) 14%, transparent); }
+
+.headline { display: flex; align-items: center; gap: 18px; margin-bottom: 16px; }
+.pct { font-size: 52px; font-weight: 650; letter-spacing: -.03em; line-height: 1; }
+.verdict { font-weight: 600; }
+.tone-good { color: var(--good); }
+.tone-warning { color: var(--warning); }
+.tone-serious { color: var(--serious); }
+.tone-critical { color: var(--critical); }
+.tone-muted { color: var(--muted); }
+
+.facts { display: flex; flex-wrap: wrap; gap: 26px; margin: 0; }
+.facts dt { font-size: 12px; color: var(--muted); }
+.facts dd { margin: 2px 0 0; font-size: 17px; font-variant-numeric: tabular-nums; }
+
+.chart { width: 100%; height: auto; display: block; }
+.chart .grid { stroke: var(--grid); stroke-width: 1; }
+.chart .axis { stroke: var(--axis); stroke-width: 1; }
+.chart .tick { fill: var(--muted); font-size: 10px; }
+.chart .empty { fill: var(--grid); }
+.chart .bar.tone-good { fill: var(--good); }
+.chart .bar.tone-warning { fill: var(--warning); }
+.chart .bar.tone-serious { fill: var(--serious); }
+.chart .bar.tone-critical { fill: var(--critical); }
+.note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; max-width: 70ch; }
+
+footer { color: var(--muted); font-size: 12.5px; margin-top: 26px; }
