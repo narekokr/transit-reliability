@@ -112,9 +112,17 @@ def transfers(city: str = "berlin", station: str = "", limit: int = 200):
 # to catch has already gone by the time you are standing at the receiving stop.
 # Survival is the share that are not missed; the penalty is how long the next
 # one takes to turn up.
+# Liu et al.: a transfer is missed when the vehicle the timetable intended you
+# to catch has already gone by the time you are standing at the receiving stop.
+# Survival is the share that are not missed; the penalty is how long the next
+# one takes to turn up.
+#
+# One pass, not two. Overall and hourly come back together via GROUPING SETS:
+# running the whole computation twice doubled the cost and tipped past the
+# statement timeout once the VM had a few million observations behind it.
 SURVIVAL_SQL = """
-WITH rec AS (
-    SELECT o.trip_id, o.start_date,
+WITH rec AS MATERIALIZED (
+    SELECT o.start_date,
            ((o.start_date::date + st.departure_time::interval)
                AT TIME ZONE c.timezone) AS sched_dep,
            o.departure_time             AS actual_dep
@@ -124,37 +132,33 @@ WITH rec AS (
                       AND st.stop_id = o.stop_id AND st.stop_sequence = o.stop_sequence
     WHERE o.city = %(city)s AND o.route_id = %(r_route)s AND o.stop_id = %(r_stop)s
       AND o.departure_time IS NOT NULL
-), gen AS (
+      AND o.recorded_at > now() - make_interval(days => %(days)s)
+), gen AS MATERIALIZED (
     SELECT o.start_date,
-           o.arrival_time AT TIME ZONE c.timezone      AS local_arrival,
+           extract(hour FROM (o.arrival_time AT TIME ZONE c.timezone))::int AS hour_of_day,
            o.scheduled_arrival + make_interval(secs => %(walk_s)s) AS ready_sched,
            o.arrival_time      + make_interval(secs => %(walk_s)s) AS ready_actual
     FROM v_observations o
     JOIN cities c ON c.city = o.city
     WHERE o.city = %(city)s AND o.route_id = %(g_route)s AND o.stop_id = %(g_stop)s
       AND o.arrival_time IS NOT NULL AND o.scheduled_arrival IS NOT NULL
+      AND o.recorded_at > now() - make_interval(days => %(days)s)
 ), joined AS (
-    SELECT g.start_date,
-           extract(hour FROM g.local_arrival)::int AS hour_of_day,
-           (SELECT r.actual_dep FROM rec r
-             WHERE r.start_date = g.start_date AND r.sched_dep >= g.ready_sched
-             ORDER BY r.sched_dep LIMIT 1) AS intended_dep,
-           (SELECT r.actual_dep FROM rec r
-             WHERE r.start_date = g.start_date AND r.actual_dep >= g.ready_actual
-             ORDER BY r.actual_dep LIMIT 1) AS caught_dep
+    SELECT g.start_date, g.hour_of_day, i.actual_dep AS intended_dep, c.actual_dep AS caught_dep
     FROM gen g
+    LEFT JOIN LATERAL (
+        SELECT r.actual_dep FROM rec r
+        WHERE r.start_date = g.start_date AND r.sched_dep >= g.ready_sched
+        ORDER BY r.sched_dep LIMIT 1
+    ) i ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT r.actual_dep FROM rec r
+        WHERE r.start_date = g.start_date AND r.actual_dep >= g.ready_actual
+        ORDER BY r.actual_dep LIMIT 1
+    ) c ON TRUE
 )
-SELECT %(group_expr)s
-"""
-
-
-def _survival_select(group_by_hour: bool):
-    grouping = "hour_of_day," if group_by_hour else ""
-    tail = "GROUP BY hour_of_day ORDER BY hour_of_day" if group_by_hour else ""
-    return SURVIVAL_SQL.replace(
-        "SELECT %(group_expr)s",
-        f"""
-SELECT {grouping}
+SELECT grouping(hour_of_day) AS is_total,
+       hour_of_day,
        count(*) FILTER (WHERE intended_dep IS NOT NULL)            AS evaluated,
        count(*) FILTER (WHERE intended_dep IS NOT NULL
                           AND caught_dep IS NOT NULL
@@ -170,23 +174,25 @@ SELECT {grouping}
              FILTER (WHERE caught_dep > intended_dep))             AS avg_penalty_s,
        count(DISTINCT start_date)                                  AS service_days
 FROM joined
-{tail}""",
-    )
+GROUP BY GROUPING SETS ((hour_of_day), ())
+ORDER BY is_total, hour_of_day
+"""
 
 
 @app.get("/api/survival")
 def survival(city: str = "berlin", g_route: str = "", g_stop: str = "",
-             r_route: str = "", r_stop: str = "", walk_s: int = 60):
+             r_route: str = "", r_stop: str = "", walk_s: int = 60,
+             days: int = 30):
     if not all([g_route, g_stop, r_route, r_stop]):
         raise HTTPException(400, "g_route, g_stop, r_route and r_stop are required")
-    args = dict(city=city, g_route=g_route, g_stop=g_stop,
-                r_route=r_route, r_stop=r_stop, walk_s=walk_s)
+    args = dict(city=city, g_route=g_route, g_stop=g_stop, r_route=r_route,
+                r_stop=r_stop, walk_s=walk_s, days=days)
     with db() as cur:
-        cur.execute(_survival_select(False), args)
-        overall = cur.fetchone()
-        cur.execute(_survival_select(True), args)
-        hourly = cur.fetchall()
-    return {"overall": overall, "hourly": hourly}
+        cur.execute(SURVIVAL_SQL, args)
+        rows = cur.fetchall()
+    overall = next((r for r in rows if r["is_total"] == 1), None)
+    hourly = [r for r in rows if r["is_total"] == 0 and r["hour_of_day"] is not None]
+    return {"overall": overall, "hourly": hourly, "window_days": days}
 
 
 @app.get("/api/health")
