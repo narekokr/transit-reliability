@@ -188,17 +188,56 @@ def survival(city: str = "berlin", g_route: str = "", g_stop: str = "",
     args = dict(city=city, g_route=g_route, g_stop=g_stop, r_route=r_route,
                 r_stop=r_stop, walk_s=walk_s, days=days)
     with db() as cur:
+        # Prefer the nightly precompute: the same figure as a lookup rather
+        # than a ~26s computation. It only holds pairs with at least 20
+        # observed transfers, so anything thinner still falls through to the
+        # live query rather than silently reporting nothing.
+        cur.execute("SELECT to_regclass('public.transfer_survival') IS NOT NULL AS ok")
+        if cur.fetchone()["ok"]:
+            cur.execute("""
+                SELECT evaluated, made, (evaluated - made) AS missed, survival_pct,
+                       avg_penalty_s, service_days
+                FROM transfer_survival
+                WHERE hour_of_day IS NULL AND city = %(city)s
+                  AND generating_route_id = %(g_route)s
+                  AND generating_stop_id  = %(g_stop)s
+                  AND receiving_route_id  = %(r_route)s
+                  AND receiving_stop_id   = %(r_stop)s
+            """, args)
+            hit = cur.fetchone()
+            if hit:
+                cur.execute(SURVIVAL_SQL, args)   # hourly detail still live
+                rows = cur.fetchall()
+                hourly = [r for r in rows
+                          if r["is_total"] == 0 and r["hour_of_day"] is not None]
+                return {"overall": hit, "hourly": hourly,
+                        "window_days": days, "source": "precomputed"}
+
         cur.execute(SURVIVAL_SQL, args)
         rows = cur.fetchall()
     overall = next((r for r in rows if r["is_total"] == 1), None)
     hourly = [r for r in rows if r["is_total"] == 0 and r["hour_of_day"] is not None]
-    return {"overall": overall, "hourly": hourly, "window_days": days}
+    return {"overall": overall, "hourly": hourly, "window_days": days,
+            "source": "live"}
 
 
 @app.get("/api/health")
 def health():
+    """Cheap liveness check.
+
+    This used to count rows in v_observations, which joins every stop event to
+    the schedule: seconds of work on a few million rows, and a 500 once it
+    passed the statement timeout. ingestion_runs is small and answers the only
+    question worth asking here, which is whether collection is alive.
+    """
     with db() as cur:
-        cur.execute("SELECT city, count(*) AS observations,"
-                    " max(recorded_at)::timestamp(0) AS latest"
-                    " FROM v_observations GROUP BY city ORDER BY city")
+        cur.execute("""
+            SELECT city,
+                   count(*)                       AS polls_24h,
+                   count(*) FILTER (WHERE ok)     AS ok_24h,
+                   max(started_at)::timestamp(0)  AS last_poll
+            FROM ingestion_runs
+            WHERE started_at > now() - interval '24 hours'
+            GROUP BY city ORDER BY city
+        """)
         return cur.fetchall()

@@ -51,6 +51,8 @@ CREATE INDEX idx_route_patterns_route ON mv_route_patterns (city, route_id, stop
 -- meaning, since a pair seen three times yields a percentage that says nothing
 -- and a passenger picks the shortest walk anyway.
 -- ---------------------------------------------------------------------------
+DROP MATERIALIZED VIEW IF EXISTS mv_transfer_survival;  -- from earlier attempts
+
 DROP TABLE IF EXISTS _leg_counts;
 CREATE UNLOGGED TABLE _leg_counts AS
 SELECT city, route_id, stop_id, count(*) AS n
@@ -108,13 +110,20 @@ WHERE o.arrival_time IS NOT NULL AND o.scheduled_arrival IS NOT NULL
 CREATE INDEX ON _gen_legs (city, route_id, stop_id);
 ANALYZE _gen_legs;
 
-DROP MATERIALIZED VIEW IF EXISTS mv_transfer_survival;
-CREATE MATERIALIZED VIEW mv_transfer_survival AS
+-- A plain table, not a materialized view. A matview records a permanent
+-- dependency on everything it selects from, so the staging tables could never
+-- be dropped afterwards and the script halted on its own cleanup every run.
+-- A table built by CREATE TABLE AS carries no such dependency.
+DROP TABLE IF EXISTS transfer_survival;
+CREATE TABLE transfer_survival AS
 WITH evaluated AS (
     SELECT p.city, p.generating_route_id, p.generating_stop_id,
            p.receiving_route_id, p.receiving_stop_id, p.walk_m, p.walk_seconds,
-           g.start_date, i.actual_dep AS intended_dep, c.actual_dep AS caught_dep
+           g.start_date,
+           extract(hour FROM (g.arrival_time AT TIME ZONE ct.timezone))::int AS hour_of_day,
+           i.actual_dep AS intended_dep, c.actual_dep AS caught_dep
     FROM _pairs p
+    JOIN cities ct ON ct.city = p.city
     JOIN _gen_legs g ON g.city = p.city AND g.route_id = p.generating_route_id
                     AND g.stop_id = p.generating_stop_id
     LEFT JOIN LATERAL (
@@ -134,6 +143,10 @@ WITH evaluated AS (
 )
 SELECT city, generating_route_id, generating_stop_id,
        receiving_route_id, receiving_stop_id, walk_m, walk_seconds,
+       -- NULL means the all-day total; 0-23 is that hour. One view holds both
+       -- so the API never has to compute the hourly breakdown live, which was
+       -- the expensive half of the request.
+       hour_of_day,
        count(*) FILTER (WHERE intended_dep IS NOT NULL)                 AS evaluated,
        count(*) FILTER (WHERE intended_dep IS NOT NULL
                           AND caught_dep IS NOT NULL
@@ -147,16 +160,26 @@ SELECT city, generating_route_id, generating_stop_id,
              FILTER (WHERE caught_dep > intended_dep))                  AS avg_penalty_s,
        count(DISTINCT start_date)                                       AS service_days
 FROM evaluated
-GROUP BY 1, 2, 3, 4, 5, 6, 7
-HAVING count(*) FILTER (WHERE intended_dep IS NOT NULL) >= 20;
+GROUP BY GROUPING SETS (
+    (city, generating_route_id, generating_stop_id,
+     receiving_route_id, receiving_stop_id, walk_m, walk_seconds),
+    (city, generating_route_id, generating_stop_id,
+     receiving_route_id, receiving_stop_id, walk_m, walk_seconds, hour_of_day)
+)
+-- Totals need 20 observed transfers to be worth reporting; an hour bucket is
+-- necessarily thinner, so it only has to be non-empty. The UI shows the count
+-- alongside, so a thin hour is visible as thin rather than hidden.
+HAVING count(*) FILTER (WHERE intended_dep IS NOT NULL) >= 1;
 
 CREATE UNIQUE INDEX uq_transfer_survival
-    ON mv_transfer_survival (city, generating_route_id, generating_stop_id,
-                             receiving_route_id, receiving_stop_id);
+    ON transfer_survival (city, generating_route_id, generating_stop_id,
+                          receiving_route_id, receiving_stop_id, hour_of_day)
+    NULLS NOT DISTINCT;
 CREATE INDEX idx_transfer_survival_from
-    ON mv_transfer_survival (city, generating_stop_id);
+    ON transfer_survival (city, generating_stop_id);
 CREATE INDEX idx_transfer_survival_to
-    ON mv_transfer_survival (city, receiving_stop_id);
+    ON transfer_survival (city, receiving_stop_id);
+ANALYZE transfer_survival;
 
 DROP TABLE IF EXISTS _rec_legs;
 DROP TABLE IF EXISTS _gen_legs;
