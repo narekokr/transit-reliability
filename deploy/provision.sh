@@ -139,6 +139,16 @@ log "Scheduled jobs"
 mkdir -p "$APP_DIR/logs"; chown "$APP_USER" "$APP_DIR/logs"
 CRON_REFRESH="17 * * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_static.lock $PY refresh_static.py >> $APP_DIR/logs/refresh_static.log 2>&1"
 CRON_PRUNE="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_prune.lock $PY prune.py >> $APP_DIR/logs/prune.log 2>&1"
+# Transfer survival is a rolling measurement over the last 30 days, so it goes
+# stale: a pair with 20 sightings today has 200 next week and a different
+# percentage. Rebuilt nightly after the prune, so it never reads rows the prune
+# is about to remove. ON_ERROR_STOP matters -- without it psql reports success
+# after failing halfway and leaves a stale table in place.
+# cron gives psql almost no environment, so it would try to connect as the
+# unix user to a database of the same name. Sourcing .env inside the job
+# keeps the password in the one file that is already mode 600 rather than
+# copying it into the crontab.
+CRON_JOURNEY="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/journey.sql' >> $APP_DIR/logs/journey.log 2>&1"
 # Replace any previous copies of our lines, keep everything else the user has.
 #
 # The `|| true` matters. On a machine with no crontab yet, `crontab -l` exits
@@ -146,8 +156,10 @@ CRON_PRUNE="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_prune.lock 
 # that killed the subshell before the echo lines ran, so crontab received an
 # empty stdin and installed an EMPTY crontab: no error, no jobs, and the
 # static feed silently never refreshed again.
-{ sudo -u "$APP_USER" crontab -l 2>/dev/null | grep -v -e refresh_static.py -e prune.py || true
-  echo "$CRON_REFRESH"; echo "$CRON_PRUNE" ; } | sudo -u "$APP_USER" crontab -
+{ sudo -u "$APP_USER" crontab -l 2>/dev/null \
+    | grep -v -e refresh_static.py -e prune.py -e journey.sql || true
+  echo "$CRON_REFRESH"; echo "$CRON_PRUNE"; echo "$CRON_JOURNEY" ; } \
+  | sudo -u "$APP_USER" crontab -
 
 systemctl enable --now cron
 echo "installed cron jobs:"

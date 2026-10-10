@@ -3,6 +3,13 @@
 -- request, because a single transfer's survival takes seconds against a few
 -- million observations and a journey needs several of them at once.
 
+-- Measurement window. The API reports `window_days` alongside every
+-- figure, so the precompute has to cover the same span or the response
+-- describes one thing and the number means another. It also bounds the
+-- build: without it this reads every observation ever collected and gets
+-- permanently slower as the database grows.
+\set window_days 30
+
 -- ---------------------------------------------------------------------------
 -- 1. Route patterns: the ordered stop list a route actually serves.
 --
@@ -56,7 +63,9 @@ DROP MATERIALIZED VIEW IF EXISTS mv_transfer_survival;  -- from earlier attempts
 DROP TABLE IF EXISTS _leg_counts;
 CREATE UNLOGGED TABLE _leg_counts AS
 SELECT city, route_id, stop_id, count(*) AS n
-FROM v_observations GROUP BY 1, 2, 3;
+FROM v_observations
+WHERE recorded_at > now() - make_interval(days => :window_days)
+GROUP BY 1, 2, 3;
 CREATE UNIQUE INDEX ON _leg_counts (city, route_id, stop_id);
 ANALYZE _leg_counts;
 
@@ -75,38 +84,86 @@ JOIN routes rg ON rg.city = tc.city AND rg.route_id = tc.generating_route_id
 JOIN routes rr ON rr.city = tc.city AND rr.route_id = tc.receiving_route_id
 ORDER BY tc.city, rg.route_short_name, rr.route_short_name, s.stop_name, tc.walk_m;
 CREATE INDEX ON _pairs (city, generating_route_id, generating_stop_id);
+-- Both sides. The receiving columns drive the lookup that builds _rec_legs,
+-- and with only the generating index that probe had nothing to use.
+CREATE INDEX ON _pairs (city, receiving_route_id, receiving_stop_id);
 ANALYZE _pairs;
 
 -- Staged into indexed tables: written as CTEs the next-departure lookup is a
 -- scan of the whole receiving set per arrival, because an intermediate result
 -- cannot carry an index.
+--
+-- Driven from the distinct stops involved, not from the observation set. Read
+-- straight off v_observations this took 3.5 hours and never finished: the view
+-- joins 11M stop_events to 11M stop_times, these queries then joined
+-- stop_times a SECOND time on the identical key to read the scheduled
+-- departure, and with work_mem at 16MB both hashes spilled to disk and the
+-- backend sat in DataFileRead. Starting from the ~20k (route, stop) pairs that
+-- are actually involved turns an 11M x 11M hash into index probes, and the
+-- single stop_times join supplies the scheduled time that the second join was
+-- being added to fetch.
+DROP TABLE IF EXISTS _rec_stops;
+CREATE UNLOGGED TABLE _rec_stops AS
+SELECT DISTINCT city, receiving_route_id AS route_id, receiving_stop_id AS stop_id
+FROM _pairs;
+CREATE UNIQUE INDEX ON _rec_stops (city, route_id, stop_id);
+ANALYZE _rec_stops;
+
+DROP TABLE IF EXISTS _gen_stops;
+CREATE UNLOGGED TABLE _gen_stops AS
+SELECT DISTINCT city, generating_route_id AS route_id, generating_stop_id AS stop_id
+FROM _pairs;
+CREATE UNIQUE INDEX ON _gen_stops (city, route_id, stop_id);
+ANALYZE _gen_stops;
+
+-- The predicates below are v_observations inlined: schedule_relationship = 0
+-- from the view, is_observed as arrival_time <= recorded_at, and delay_source
+-- <> 'unknown', which the stop_times match already guarantees once
+-- arrival_time is present.
+--
+-- st.departure_time is deliberately NOT required to be non-null. A row with no
+-- scheduled departure can never be chosen as the intended departure, but it can
+-- still be the vehicle actually caught, so dropping it would change the result.
 DROP TABLE IF EXISTS _rec_legs;
 CREATE UNLOGGED TABLE _rec_legs AS
-SELECT o.city, o.route_id, o.stop_id, o.start_date,
-       ((o.start_date::date + st.departure_time::interval)
-           AT TIME ZONE c.timezone) AS sched_dep,
-       o.departure_time             AS actual_dep
-FROM v_observations o
-JOIN cities c ON c.city = o.city
-JOIN stop_times st ON st.city = o.city AND st.trip_id = o.trip_id
-                  AND st.stop_id = o.stop_id AND st.stop_sequence = o.stop_sequence
-WHERE o.departure_time IS NOT NULL
-  AND EXISTS (SELECT 1 FROM _pairs p WHERE p.city = o.city
-                AND p.receiving_route_id = o.route_id
-                AND p.receiving_stop_id = o.stop_id);
+SELECT se.city, se.route_id, se.stop_id, se.start_date,
+       ((se.start_date::date + st.departure_time::interval)
+           AT TIME ZONE ct.timezone) AS sched_dep,
+       se.departure_time             AS actual_dep
+FROM _rec_stops rs
+JOIN stop_events se ON se.city = rs.city AND se.route_id = rs.route_id
+                   AND se.stop_id = rs.stop_id
+JOIN cities ct ON ct.city = se.city
+JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
+                  AND st.stop_id = se.stop_id
+                  AND st.stop_sequence = se.stop_sequence
+WHERE se.schedule_relationship = 0
+  AND se.departure_time IS NOT NULL
+  AND se.arrival_time IS NOT NULL
+  AND se.arrival_time <= se.recorded_at
+  AND se.recorded_at > now() - make_interval(days => :window_days);
 CREATE INDEX ON _rec_legs (city, route_id, stop_id, start_date, sched_dep);
 CREATE INDEX ON _rec_legs (city, route_id, stop_id, start_date, actual_dep);
 ANALYZE _rec_legs;
 
 DROP TABLE IF EXISTS _gen_legs;
 CREATE UNLOGGED TABLE _gen_legs AS
-SELECT o.city, o.route_id, o.stop_id, o.start_date,
-       o.scheduled_arrival, o.arrival_time
-FROM v_observations o
-WHERE o.arrival_time IS NOT NULL AND o.scheduled_arrival IS NOT NULL
-  AND EXISTS (SELECT 1 FROM _pairs p WHERE p.city = o.city
-                AND p.generating_route_id = o.route_id
-                AND p.generating_stop_id = o.stop_id);
+SELECT se.city, se.route_id, se.stop_id, se.start_date,
+       ((se.start_date::date + st.arrival_time::interval)
+           AT TIME ZONE ct.timezone) AS scheduled_arrival,
+       se.arrival_time
+FROM _gen_stops gs
+JOIN stop_events se ON se.city = gs.city AND se.route_id = gs.route_id
+                   AND se.stop_id = gs.stop_id
+JOIN cities ct ON ct.city = se.city
+JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
+                  AND st.stop_id = se.stop_id
+                  AND st.stop_sequence = se.stop_sequence
+WHERE se.schedule_relationship = 0
+  AND se.arrival_time IS NOT NULL
+  AND se.arrival_time <= se.recorded_at
+  AND st.arrival_time IS NOT NULL
+  AND se.recorded_at > now() - make_interval(days => :window_days);
 CREATE INDEX ON _gen_legs (city, route_id, stop_id);
 ANALYZE _gen_legs;
 
@@ -184,4 +241,6 @@ ANALYZE transfer_survival;
 DROP TABLE IF EXISTS _rec_legs;
 DROP TABLE IF EXISTS _gen_legs;
 DROP TABLE IF EXISTS _leg_counts;
+DROP TABLE IF EXISTS _rec_stops;
+DROP TABLE IF EXISTS _gen_stops;
 DROP TABLE IF EXISTS _pairs;
