@@ -148,7 +148,15 @@ CRON_PRUNE="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_prune.lock 
 # unix user to a database of the same name. Sourcing .env inside the job
 # keeps the password in the one file that is already mode 600 rather than
 # copying it into the crontab.
-CRON_JOURNEY="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/journey.sql' >> $APP_DIR/logs/journey.log 2>&1"
+# Transfer survival is incremental. The nightly job computes only the days
+# not yet stored -- normally yesterday -- and rolls the stored counts up into
+# the table the API reads. Recomputing the whole window from scratch took
+# 4h13m on this VM; one day takes minutes and does not grow with the window.
+#
+# The pair set and the route patterns come from the static timetable, so they
+# rebuild weekly with it rather than nightly. Sunday, before the daily job.
+CRON_PAIRS="35 2 * * 0 cd $APP_DIR && /usr/bin/flock -n /tmp/transit_pairs.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/transfer_pairs.sql' >> $APP_DIR/logs/transfer_pairs.log 2>&1"
+CRON_COUNTS="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/transfer_counts.sql -f metrics/transfer_rollup.sql' >> $APP_DIR/logs/transfer_counts.log 2>&1"
 # Replace any previous copies of our lines, keep everything else the user has.
 #
 # The `|| true` matters. On a machine with no crontab yet, `crontab -l` exits
@@ -157,8 +165,10 @@ CRON_JOURNEY="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.l
 # empty stdin and installed an EMPTY crontab: no error, no jobs, and the
 # static feed silently never refreshed again.
 { sudo -u "$APP_USER" crontab -l 2>/dev/null \
-    | grep -v -e refresh_static.py -e prune.py -e journey.sql || true
-  echo "$CRON_REFRESH"; echo "$CRON_PRUNE"; echo "$CRON_JOURNEY" ; } \
+    | grep -v -e refresh_static.py -e prune.py -e journey.sql \
+                -e transfer_pairs.sql -e transfer_counts.sql || true
+  echo "$CRON_REFRESH"; echo "$CRON_PRUNE"
+  echo "$CRON_PAIRS";   echo "$CRON_COUNTS" ; } \
   | sudo -u "$APP_USER" crontab -
 
 systemctl enable --now cron

@@ -1,7 +1,17 @@
--- Journey search: A to B with up to two transfers, annotated with measured
--- survival. Two objects, both refreshed by cron rather than computed per
--- request, because a single transfer's survival takes seconds against a few
--- million observations and a journey needs several of them at once.
+-- REFERENCE IMPLEMENTATION -- not the scheduled job.
+--
+-- This recomputes transfer survival over the whole window from scratch. It is
+-- kept because it is the baseline the incremental path is measured against,
+-- and because it is the only version that can rebuild the table from nothing.
+--
+-- Do not put it in cron. On the VM it ran for 4h13m, against 1m54s for the
+-- same 21 days through metrics/transfer_counts.sql plus 3.6s to roll up, and
+-- its cost grows with the window while the incremental path's does not.
+--
+-- The nightly chain is:
+--     metrics/transfer_pairs.sql    (weekly, timetable-derived)
+--     metrics/transfer_counts.sql   (the days not yet stored)
+--     metrics/transfer_rollup.sql   (aggregate into transfer_survival)
 
 -- Measurement window. The API reports `window_days` alongside every
 -- figure, so the precompute has to cover the same span or the response
@@ -18,37 +28,6 @@
 -- trip in each direction is a good enough representative and keeps the graph
 -- small: one row per route, direction and stop instead of one per trip.
 -- ---------------------------------------------------------------------------
-DROP MATERIALIZED VIEW IF EXISTS mv_route_patterns CASCADE;
-CREATE MATERIALIZED VIEW mv_route_patterns AS
-WITH trip_len AS (
-    SELECT st.city, t.route_id, coalesce(t.direction_id, 0) AS direction_id,
-           st.trip_id, count(*) AS n_stops,
-           row_number() OVER (PARTITION BY st.city, t.route_id,
-                                           coalesce(t.direction_id, 0)
-                              ORDER BY count(*) DESC, st.trip_id) AS rn
-    FROM stop_times st
-    JOIN trips t ON t.city = st.city AND t.trip_id = st.trip_id
-    GROUP BY 1, 2, 3, 4
-)
-SELECT tl.city, tl.route_id, tl.direction_id,
-       st.stop_id, st.stop_sequence,
-       -- Scheduled times carried along so a journey can be costed in minutes
-       -- rather than in stops. Without them the search ranks a detour via the
-       -- airport alongside a direct ride, because 84 stops and 4 stops are
-       -- both just "a number of hops". GTFS times are text and run past 24h
-       -- for after-midnight service, hence interval rather than time.
-       st.arrival_time::interval   AS sched_arr,
-       st.departure_time::interval AS sched_dep
-FROM trip_len tl
-JOIN stop_times st ON st.city = tl.city AND st.trip_id = tl.trip_id
-WHERE tl.rn = 1;
-
-CREATE UNIQUE INDEX uq_route_patterns
-    ON mv_route_patterns (city, route_id, direction_id, stop_sequence);
-CREATE INDEX idx_route_patterns_stop ON mv_route_patterns (city, stop_id);
-CREATE INDEX idx_route_patterns_route ON mv_route_patterns (city, route_id, stop_id);
-
-
 -- ---------------------------------------------------------------------------
 -- 2. Measured survival per transfer candidate.
 --
@@ -148,7 +127,12 @@ WHERE se.schedule_relationship = 0
   AND se.departure_time IS NOT NULL
   AND se.arrival_time IS NOT NULL
   AND se.arrival_time <= se.recorded_at
-  AND se.recorded_at > now() - make_interval(days => :window_days);
+  AND se.recorded_at > now() - make_interval(days => :window_days)
+  -- VBB signals cancellation at TRIP level only: the stop rows stay
+  -- SCHEDULED while the trip carries CANCELED. Without this the vehicle counts
+  -- as having run. v_observations filters it; inlining the view's predicates
+  -- by hand is what lost it.
+  AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6]);
 CREATE INDEX ON _rec_legs (city, route_id, stop_id, start_date, sched_dep);
 CREATE INDEX ON _rec_legs (city, route_id, stop_id, start_date, actual_dep);
 ANALYZE _rec_legs;
@@ -170,7 +154,12 @@ WHERE se.schedule_relationship = 0
   AND se.arrival_time IS NOT NULL
   AND se.arrival_time <= se.recorded_at
   AND st.arrival_time IS NOT NULL
-  AND se.recorded_at > now() - make_interval(days => :window_days);
+  AND se.recorded_at > now() - make_interval(days => :window_days)
+  -- VBB signals cancellation at TRIP level only: the stop rows stay
+  -- SCHEDULED while the trip carries CANCELED. Without this the vehicle counts
+  -- as having run. v_observations filters it; inlining the view's predicates
+  -- by hand is what lost it.
+  AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6]);
 CREATE INDEX ON _gen_legs (city, route_id, stop_id);
 ANALYZE _gen_legs;
 
