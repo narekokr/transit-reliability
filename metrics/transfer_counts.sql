@@ -27,18 +27,37 @@
 
 -- Which days still need computing. Today is excluded: it is still being
 -- collected, and a day recorded once is never revisited.
+--
+-- Driven from the calendar, not from stop_events. Asking stop_events which
+-- days it holds means reading all of it -- nothing indexes start_date on its
+-- own -- to produce twenty dates. Probing "does this city have this day"
+-- instead is one lookup per city-day against uq_stop_events_dedup, whose
+-- leading columns are (city, start_date).
 DROP TABLE IF EXISTS _todo;
 CREATE UNLOGGED TABLE _todo AS
-SELECT DISTINCT se.start_date
-FROM stop_events se
-WHERE se.start_date::date BETWEEN current_date - :window_days AND current_date - 1
+SELECT DISTINCT to_char(g.day, 'YYYYMMDD') AS start_date
+FROM generate_series(current_date - :window_days, current_date - 1,
+                     interval '1 day') AS g(day)
+CROSS JOIN cities ct
+WHERE EXISTS (
+        SELECT 1 FROM stop_events se
+        WHERE se.city = ct.city
+          AND se.start_date = to_char(g.day, 'YYYYMMDD'))
   AND NOT EXISTS (
         SELECT 1 FROM transfer_counts tc
-        WHERE se.start_date::date BETWEEN tc.period_start AND tc.period_end)
+        WHERE g.day::date BETWEEN tc.period_start AND tc.period_end)
 -- Most recent first: the useful end of the window fills in first.
-ORDER BY se.start_date DESC
+ORDER BY 1 DESC
 LIMIT :max_days;
 ANALYZE _todo;
+
+-- Every city-day to be built, carrying the timezone the local clock needs.
+-- This is what the scans below lead with.
+DROP TABLE IF EXISTS _days;
+CREATE UNLOGGED TABLE _days AS
+SELECT ct.city, ct.timezone, d.start_date
+FROM _todo d CROSS JOIN cities ct;
+ANALYZE _days;
 
 \echo 'days to compute:'
 SELECT count(*) AS days, min(start_date) AS from_day, max(start_date) AS to_day
@@ -63,30 +82,60 @@ FROM transfer_pairs;
 CREATE UNIQUE INDEX ON _gen_stops (city, route_id, stop_id);
 ANALYZE _gen_stops;
 
--- Receiving side: scheduled and actual departures, for the days in question.
+-- The three days' events, scheduled times attached. Both sides below are cut
+-- from this one pass.
+--
+-- It has to be its own table. With _rec_stops present in the same query the
+-- planner drives from it through idx_stop_events_route_stop (city, route_id,
+-- stop_id) -- 14k cheap-looking probes -- but that index carries no date, so
+-- each probe walks a stop's entire history and the day filter discards the
+-- rest afterwards: 3.0m buffers read and 15.3m of 16m rows thrown away, to
+-- build three days. That is how the incremental job came to take longer than
+-- the full rebuild it replaced. With only _days to join against, the day has
+-- to lead, and (city, start_date) is what uq_stop_events_dedup indexes.
+--
+-- Joining stop_times here rather than once per side also halves the random
+-- probes into it, and it is the larger table of the two.
+DROP TABLE IF EXISTS _ev;
+CREATE UNLOGGED TABLE _ev AS
+WITH day_events AS MATERIALIZED (
+    SELECT se.city, se.route_id, se.stop_id, se.start_date, se.trip_id,
+           se.stop_sequence, se.arrival_time, se.departure_time, d.timezone
+    FROM _days d
+    JOIN stop_events se ON se.city = d.city AND se.start_date = d.start_date
+    WHERE se.schedule_relationship = 0
+      AND se.arrival_time IS NOT NULL
+      AND se.arrival_time <= se.recorded_at
+      -- VBB signals cancellation at TRIP level only: the stop rows stay
+      -- SCHEDULED while the trip carries CANCELED. Without this the vehicle
+      -- counts as having run. v_observations filters it; inlining the view's
+      -- predicates by hand is what lost it.
+      AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6])
+)
+SELECT e.city, e.route_id, e.stop_id, e.start_date,
+       e.arrival_time, e.departure_time,
+       ((e.start_date::date + st.arrival_time::interval)
+           AT TIME ZONE e.timezone) AS sched_arr,
+       ((e.start_date::date + st.departure_time::interval)
+           AT TIME ZONE e.timezone) AS sched_dep
+FROM day_events e
+JOIN stop_times st ON st.city = e.city AND st.trip_id = e.trip_id
+                  AND st.stop_id = e.stop_id
+                  AND st.stop_sequence = e.stop_sequence;
+CREATE INDEX ON _ev (city, route_id, stop_id);
+ANALYZE _ev;
+
+-- Receiving side: scheduled and actual departures. sched_dep is allowed to be
+-- null -- a stop with no scheduled departure can never be the intended one,
+-- but it can still be the vehicle actually caught.
 DROP TABLE IF EXISTS _rec;
 CREATE UNLOGGED TABLE _rec AS
-SELECT se.city, se.route_id, se.stop_id, se.start_date,
-       ((se.start_date::date + st.departure_time::interval)
-           AT TIME ZONE ct.timezone) AS sched_dep,
-       se.departure_time             AS actual_dep
-FROM _rec_stops rs
-JOIN stop_events se ON se.city = rs.city AND se.route_id = rs.route_id
-                   AND se.stop_id = rs.stop_id
-JOIN _todo d ON d.start_date = se.start_date
-JOIN cities ct ON ct.city = se.city
-JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
-                  AND st.stop_id = se.stop_id
-                  AND st.stop_sequence = se.stop_sequence
-WHERE se.schedule_relationship = 0
-  AND se.departure_time IS NOT NULL
-  AND se.arrival_time IS NOT NULL
-  AND se.arrival_time <= se.recorded_at
-  -- VBB signals cancellation at TRIP level only: the stop rows stay
-  -- SCHEDULED while the trip carries CANCELED. Without this the vehicle counts
-  -- as having run. v_observations filters it; inlining the view's predicates
-  -- by hand is what lost it.
-  AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6]);
+SELECT e.city, e.route_id, e.stop_id, e.start_date,
+       e.sched_dep, e.departure_time AS actual_dep
+FROM _ev e
+JOIN _rec_stops rs ON rs.city = e.city AND rs.route_id = e.route_id
+                  AND rs.stop_id = e.stop_id
+WHERE e.departure_time IS NOT NULL;
 CREATE INDEX ON _rec (city, route_id, stop_id, start_date, sched_dep);
 CREATE INDEX ON _rec (city, route_id, stop_id, start_date, actual_dep);
 ANALYZE _rec;
@@ -94,27 +143,12 @@ ANALYZE _rec;
 -- Generating side: scheduled and actual arrivals.
 DROP TABLE IF EXISTS _gen;
 CREATE UNLOGGED TABLE _gen AS
-SELECT se.city, se.route_id, se.stop_id, se.start_date,
-       ((se.start_date::date + st.arrival_time::interval)
-           AT TIME ZONE ct.timezone) AS scheduled_arrival,
-       se.arrival_time
-FROM _gen_stops gs
-JOIN stop_events se ON se.city = gs.city AND se.route_id = gs.route_id
-                   AND se.stop_id = gs.stop_id
-JOIN _todo d ON d.start_date = se.start_date
-JOIN cities ct ON ct.city = se.city
-JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
-                  AND st.stop_id = se.stop_id
-                  AND st.stop_sequence = se.stop_sequence
-WHERE se.schedule_relationship = 0
-  AND se.arrival_time IS NOT NULL
-  AND se.arrival_time <= se.recorded_at
-  AND st.arrival_time IS NOT NULL
-  -- VBB signals cancellation at TRIP level only: the stop rows stay
-  -- SCHEDULED while the trip carries CANCELED. Without this the vehicle counts
-  -- as having run. v_observations filters it; inlining the view's predicates
-  -- by hand is what lost it.
-  AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6]);
+SELECT e.city, e.route_id, e.stop_id, e.start_date,
+       e.sched_arr AS scheduled_arrival, e.arrival_time
+FROM _ev e
+JOIN _gen_stops gs ON gs.city = e.city AND gs.route_id = e.route_id
+                  AND gs.stop_id = e.stop_id
+WHERE e.sched_arr IS NOT NULL;
 CREATE INDEX ON _gen (city, route_id, stop_id);
 ANALYZE _gen;
 
@@ -183,8 +217,10 @@ HAVING count(*) FILTER (WHERE intended_dep IS NOT NULL) >= 1;
 DELETE FROM transfer_counts WHERE period_end < current_date - :window_days;
 
 ANALYZE transfer_counts;
+DROP TABLE IF EXISTS _ev;
 DROP TABLE IF EXISTS _rec;
 DROP TABLE IF EXISTS _gen;
 DROP TABLE IF EXISTS _rec_stops;
 DROP TABLE IF EXISTS _gen_stops;
 DROP TABLE IF EXISTS _todo;
+DROP TABLE IF EXISTS _days;
