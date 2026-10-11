@@ -31,7 +31,14 @@ WITH trip_len AS (
     GROUP BY 1, 2, 3, 4
 )
 SELECT tl.city, tl.route_id, tl.direction_id,
-       st.stop_id, st.stop_sequence
+       st.stop_id, st.stop_sequence,
+       -- Scheduled times carried along so a journey can be costed in minutes
+       -- rather than in stops. Without them the search ranks a detour via the
+       -- airport alongside a direct ride, because 84 stops and 4 stops are
+       -- both just "a number of hops". GTFS times are text and run past 24h
+       -- for after-midnight service, hence interval rather than time.
+       st.arrival_time::interval   AS sched_arr,
+       st.departure_time::interval AS sched_dep
 FROM trip_len tl
 JOIN stop_times st ON st.city = tl.city AND st.trip_id = tl.trip_id
 WHERE tl.rn = 1;
@@ -178,13 +185,15 @@ WITH evaluated AS (
            p.receiving_route_id, p.receiving_stop_id, p.walk_m, p.walk_seconds,
            g.start_date,
            extract(hour FROM (g.arrival_time AT TIME ZONE ct.timezone))::int AS hour_of_day,
-           i.actual_dep AS intended_dep, c.actual_dep AS caught_dep
+           g.scheduled_arrival,
+           i.actual_dep AS intended_dep, i.sched_dep AS intended_sched,
+           c.actual_dep AS caught_dep
     FROM _pairs p
     JOIN cities ct ON ct.city = p.city
     JOIN _gen_legs g ON g.city = p.city AND g.route_id = p.generating_route_id
                     AND g.stop_id = p.generating_stop_id
     LEFT JOIN LATERAL (
-        SELECT r.actual_dep FROM _rec_legs r
+        SELECT r.actual_dep, r.sched_dep FROM _rec_legs r
         WHERE r.city = p.city AND r.route_id = p.receiving_route_id
           AND r.stop_id = p.receiving_stop_id AND r.start_date = g.start_date
           AND r.sched_dep >= g.scheduled_arrival + make_interval(secs => p.walk_seconds)
@@ -215,6 +224,15 @@ SELECT city, generating_route_id, generating_stop_id,
                                                                         AS survival_pct,
        round(avg(extract(epoch FROM (caught_dep - intended_dep)))
              FILTER (WHERE caught_dep > intended_dep))                  AS avg_penalty_s,
+       -- How long the timetable means you to stand there: from the moment the
+       -- walk is done to the intended vehicle's scheduled departure. This is
+       -- the only defensible wait figure for a transfer. Headway/2 assumes you
+       -- arrive at a random moment, which is exactly what a scheduled
+       -- connection is not, and without any wait at all a journey with two
+       -- changes costs less than the direct ride it replaces.
+       round(avg(extract(epoch FROM (intended_sched
+                 - (scheduled_arrival + make_interval(secs => walk_seconds)))))
+             FILTER (WHERE intended_dep IS NOT NULL))                   AS avg_slack_s,
        count(DISTINCT start_date)                                       AS service_days
 FROM evaluated
 GROUP BY GROUPING SETS (

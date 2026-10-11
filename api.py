@@ -221,6 +221,203 @@ def survival(city: str = "berlin", g_route: str = "", g_stop: str = "",
             "source": "live"}
 
 
+# ---------------------------------------------------------------------------
+# Journey search: A to B with up to two transfers, each one scored by measured
+# survival.
+#
+# Searched from both ends and joined in the middle. Expanding two transfers
+# forward means (routes at origin) x (stops downstream) x (transfers there) x
+# (stops downstream again) x (transfers there), which runs to millions of
+# combinations. Searching one transfer forward from the origin and one
+# backward from the destination leaves two sets of a few hundred rows that
+# meet on the middle route, and the whole search stays under 200ms.
+#
+# The survival of a two-transfer journey is the product of its two transfer
+# probabilities. That assumes the two are independent, which is not strictly
+# true: one delayed vehicle can cause both misses. Treat it as an upper bound
+# on a joint probability, not a measurement of one. Single-transfer figures
+# are measured directly and carry no such assumption.
+#
+# Every frontier is MATERIALIZED on purpose. Postgres estimates these CTEs at
+# one to three rows where they return hundreds, and on that estimate it
+# re-evaluates the inner frontier once per outer row: 21 seconds for a journey
+# between two adjacent stations whose frontiers are only a few hundred rows
+# each. Materializing computes each one once.
+#
+# Wait time is deliberately not modelled. In-vehicle time comes from the
+# schedule and walking time from the transfer's distance, but how long you
+# stand on the platform depends on the headway of the line you are catching,
+# which is a separate measurement. The honest claim here is in-vehicle plus
+# walking, labelled as such.
+JOURNEY_SQL = """
+WITH fwd AS MATERIALIZED (
+    -- every (route, direction) leaving the origin, and every stop it then
+    -- reaches, with the scheduled in-vehicle time to get there
+    SELECT a.city, a.route_id, a.direction_id,
+           x.stop_id AS alight, x.stop_sequence - a.stop_sequence AS hops,
+           extract(epoch FROM (x.sched_arr - a.sched_dep))/60.0 AS mins
+    FROM mv_route_patterns a
+    JOIN stops s ON s.city = a.city AND s.stop_id = a.stop_id
+                AND s.stop_name = %(origin)s
+    JOIN mv_route_patterns x ON x.city = a.city AND x.route_id = a.route_id
+                            AND x.direction_id = a.direction_id
+                            AND x.stop_sequence > a.stop_sequence
+    WHERE a.city = %(city)s
+), bwd AS MATERIALIZED (
+    -- mirror image: every stop from which some route reaches the destination
+    SELECT e.city, e.route_id, e.direction_id,
+           b.stop_id AS board, e.stop_sequence - b.stop_sequence AS hops,
+           extract(epoch FROM (e.sched_arr - b.sched_dep))/60.0 AS mins
+    FROM mv_route_patterns e
+    JOIN stops s ON s.city = e.city AND s.stop_id = e.stop_id
+                AND s.stop_name = %(dest)s
+    JOIN mv_route_patterns b ON b.city = e.city AND b.route_id = e.route_id
+                            AND b.direction_id = e.direction_id
+                            AND b.stop_sequence < e.stop_sequence
+    WHERE e.city = %(city)s
+), f1 AS MATERIALIZED (
+    SELECT f.city, f.route_id AS r1, f.alight AS x1, f.hops AS hops1, f.mins AS mins1,
+           ts.survival_pct AS s1, ts.evaluated AS n1,
+           ts.walk_m AS wm1,
+           (ts.walk_seconds + coalesce(ts.avg_slack_s, 0))/60.0 AS change1_mins,
+           ts.receiving_route_id AS m_route, ts.receiving_stop_id AS m_board
+    FROM fwd f
+    JOIN transfer_survival ts ON ts.city = f.city AND ts.hour_of_day IS NULL
+                             AND ts.generating_route_id = f.route_id
+                             AND ts.generating_stop_id = f.alight
+    WHERE ts.survival_pct IS NOT NULL AND ts.evaluated >= %(min_obs)s
+      -- Changing from a line to itself is not a transfer, it is staying on
+      -- the train. The candidate set contains these because two platforms of
+      -- the same route sit within walking distance of each other.
+      AND ts.receiving_route_id <> f.route_id
+      -- A connection the timetable spaces more than half an hour apart is not
+      -- a journey option, and it drags survival upward: pairs with over an
+      -- hour of slack average 99.0 survival against 90.5 for those under ten
+      -- minutes, because you cannot miss a vehicle that leaves much later.
+      -- (Percent signs are spelled out: a literal one here would be read as a
+      -- query parameter.)
+      AND coalesce(ts.avg_slack_s, 0) <= %(max_slack_s)s
+), pre AS MATERIALIZED (
+    SELECT b.city, ts.generating_route_id AS m_route, ts.generating_stop_id AS m_alight,
+           ts.survival_pct AS s2, ts.evaluated AS n2,
+           ts.walk_m AS wm2,
+           (ts.walk_seconds + coalesce(ts.avg_slack_s, 0))/60.0 AS change2_mins,
+           b.route_id AS r3, b.hops AS hops3, b.mins AS mins3
+    FROM bwd b
+    JOIN transfer_survival ts ON ts.city = b.city AND ts.hour_of_day IS NULL
+                             AND ts.receiving_route_id = b.route_id
+                             AND ts.receiving_stop_id = b.board
+    WHERE ts.survival_pct IS NOT NULL AND ts.evaluated >= %(min_obs)s
+      AND ts.generating_route_id <> b.route_id
+      AND coalesce(ts.avg_slack_s, 0) <= %(max_slack_s)s
+), direct AS (
+    SELECT 0 AS transfers, f.route_id AS r1,
+           NULL::text AS x1, NULL::text AS r2, NULL::text AS x2, NULL::text AS r3,
+           100.0::numeric AS survival, NULL::bigint AS min_obs,
+           f.hops, f.mins AS ride_mins, 0::numeric AS walk_m,
+           0::numeric AS change_mins
+    FROM fwd f
+    JOIN stops sd ON sd.city = f.city AND sd.stop_id = f.alight
+                 AND sd.stop_name = %(dest)s
+), one AS (
+    SELECT 1 AS transfers, f.r1, f.x1, b.route_id AS r2,
+           NULL::text AS x2, NULL::text AS r3,
+           f.s1 AS survival, f.n1 AS min_obs,
+           f.hops1 + b.hops AS hops, f.mins1 + b.mins AS ride_mins,
+           f.wm1 AS walk_m, f.change1_mins AS change_mins
+    FROM f1 f
+    JOIN bwd b ON b.city = f.city AND b.route_id = f.m_route AND b.board = f.m_board
+), two AS (
+    SELECT 2 AS transfers, f.r1, f.x1, f.m_route AS r2, p.m_alight AS x2, p.r3,
+           round(f.s1 * p.s2 / 100.0, 1) AS survival, least(f.n1, p.n2) AS min_obs,
+           f.hops1 + (mx.stop_sequence - mb.stop_sequence) + p.hops3 AS hops,
+           f.mins1 + extract(epoch FROM (mx.sched_arr - mb.sched_dep))/60.0
+                   + p.mins3 AS ride_mins,
+           f.wm1 + p.wm2 AS walk_m,
+           f.change1_mins + p.change2_mins AS change_mins
+    FROM f1 f
+    JOIN pre p ON p.city = f.city AND p.m_route = f.m_route
+               AND p.r3 <> f.r1
+    -- The middle route has to actually run from where you board it to where
+    -- you leave it, in that order, in one direction. Without this check the
+    -- two frontiers join on route identity alone and invent journeys that
+    -- ride a line backwards.
+    JOIN mv_route_patterns mb ON mb.city = f.city AND mb.route_id = f.m_route
+                             AND mb.stop_id = f.m_board
+    JOIN mv_route_patterns mx ON mx.city = f.city AND mx.route_id = f.m_route
+                             AND mx.stop_id = p.m_alight
+                             AND mx.direction_id = mb.direction_id
+                             AND mx.stop_sequence > mb.stop_sequence
+), all_j AS (
+    SELECT * FROM direct
+    UNION ALL SELECT * FROM one
+    UNION ALL SELECT * FROM two
+), named AS (
+    -- One row per distinct sequence of lines. A big interchange offers the
+    -- same line pair on several platforms, and a passenger choosing between
+    -- them is choosing between identical journeys.
+    SELECT DISTINCT ON (j.transfers, r1.route_short_name,
+                        r2.route_short_name, r3.route_short_name)
+           j.transfers,
+           r1.route_short_name AS line1, r1.route_type::int AS type1,
+           s1.stop_name       AS change1,
+           r2.route_short_name AS line2, r2.route_type::int AS type2,
+           s2.stop_name       AS change2,
+           r3.route_short_name AS line3, r3.route_type::int AS type3,
+           j.survival, j.min_obs, j.hops,
+           round(j.ride_mins)                 AS ride_mins,
+           round(j.change_mins)               AS change_mins,
+           round(j.walk_m)                    AS walk_m,
+           round(j.ride_mins + j.change_mins) AS total_mins
+    FROM all_j j
+    JOIN routes r1      ON r1.city = %(city)s AND r1.route_id = j.r1
+    LEFT JOIN routes r2 ON r2.city = %(city)s AND r2.route_id = j.r2
+    LEFT JOIN routes r3 ON r3.city = %(city)s AND r3.route_id = j.r3
+    LEFT JOIN stops  s1 ON s1.city = %(city)s AND s1.stop_id  = j.x1
+    LEFT JOIN stops  s2 ON s2.city = %(city)s AND s2.stop_id  = j.x2
+    WHERE j.ride_mins > 0
+    ORDER BY j.transfers, r1.route_short_name, r2.route_short_name,
+             r3.route_short_name, j.ride_mins + j.change_mins, j.survival DESC
+)
+SELECT * FROM named
+-- Drop the absurd detours. Anything more than twice the quickest journey is
+-- not a travel option a passenger would weigh, however reliable it is.
+WHERE total_mins <= 2 * (SELECT min(total_mins) FROM named)
+ORDER BY total_mins, transfers, survival DESC
+LIMIT %(limit)s
+"""
+
+
+@app.get("/api/journey")
+def journey(city: str = "berlin", origin: str = "", dest: str = "",
+            min_obs: int = 20, max_slack_min: int = 30, limit: int = 40):
+    """Journeys from one station to another, ranked by time, scored by survival."""
+    if not origin or not dest:
+        raise HTTPException(400, "origin and dest are required")
+    if origin == dest:
+        raise HTTPException(400, "origin and dest are the same station")
+    with db() as cur:
+        cur.execute("SELECT to_regclass('public.transfer_survival') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            raise HTTPException(
+                503, "transfer_survival has not been built yet; run metrics/journey.sql")
+        cur.execute(JOURNEY_SQL, dict(city=city, origin=origin, dest=dest,
+                                      min_obs=min_obs, limit=limit,
+                                      max_slack_s=max_slack_min * 60))
+        rows = cur.fetchall()
+    return {
+        "origin": origin, "dest": dest, "city": city,
+        "journeys": rows,
+        # Said once, here, so the UI can show it rather than imply precision
+        # the number does not have.
+        "note": ("Survival for a two-transfer journey is the product of its two "
+                 "transfer probabilities and assumes they are independent, so it "
+                 "is an upper bound. Journey time is scheduled in-vehicle time "
+                 "plus, at each change, the walk and the timetabled wait for the "
+                 "connecting vehicle."),
+    }
+
+
 @app.get("/api/health")
 def health():
     """Cheap liveness check.
