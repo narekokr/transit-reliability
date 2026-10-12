@@ -12,6 +12,11 @@
 -- Self-healing by design: it processes every eligible day that no stored
 -- period covers. Normally that is yesterday. After an outage it is the days
 -- that were missed, and after a seed it is everything since the baseline.
+--
+-- It heals gaps in the day axis, not in the pair axis: a pair that only just
+-- cleared the threshold in transfer_pairs gets no rows for the days already
+-- stored. See the note in metrics/transfer_pairs.sql for why that is left
+-- alone and how it shows up in the output.
 
 \set window_days 30
 

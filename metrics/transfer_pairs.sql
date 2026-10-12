@@ -6,6 +6,19 @@
 -- seen at a stop, which the count does not need. The looser threshold admits
 -- a few legs that never join to the schedule; those produce no evaluated
 -- transfers downstream and fall out there instead.
+--
+-- Known limitation, and a direct consequence of the incremental design. The
+-- >= 20 threshold is measured against the current window, so the set grows as
+-- collection does: it went from 33,301 pairs to 38,480 between two rebuilds
+-- here. transfer_counts only computes service days it has not stored, so the
+-- days already in it hold no rows for a newly admitted pair, and that pair's
+-- history starts at this rebuild rather than reaching back thirty days.
+--
+-- Left as is rather than fixed by truncating transfer_counts, which would put
+-- the whole window back in the queue for the sake of pairs that only just
+-- became measurable. The effect is visible instead of hidden: such a pair
+-- carries a small service_days and a correspondingly wide Wilson interval, so
+-- it sorts below the pairs with real history rather than above them.
 
 \set window_days 30
 

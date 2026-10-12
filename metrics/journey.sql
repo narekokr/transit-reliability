@@ -5,8 +5,14 @@
 -- and because it is the only version that can rebuild the table from nothing.
 --
 -- Do not put it in cron. On the VM it ran for 4h13m, against 1m54s for the
--- same 21 days through metrics/transfer_counts.sql plus 3.6s to roll up, and
--- its cost grows with the window while the incremental path's does not.
+-- same 21 days through metrics/transfer_counts.sql plus 3.6s to roll up.
+--
+-- That 4h13m predates the single-pass fix below, so it was partly measuring a
+-- bad plan rather than the cost of a full rebuild, and it is due re-timing. A
+-- baseline running a worse plan than the thing it is compared against flatters
+-- the comparison. The structural claim survives whatever the new number is:
+-- this reads every observation in the window every time, so its cost grows
+-- with the window, while the incremental path reads one day and does not.
 --
 -- The nightly chain is:
 --     metrics/transfer_pairs.sql    (weekly, timetable-derived)
@@ -18,7 +24,15 @@
 -- describes one thing and the number means another. It also bounds the
 -- build: without it this reads every observation ever collected and gets
 -- permanently slower as the database grows.
-\set window_days 30
+-- Overridable, because "its cost grows with the window" is a claim this
+-- script is the only thing able to measure:
+--     psql -v window_days=7 -f metrics/journey.sql
+\if :{?window_days}
+\else
+  \set window_days 30
+\endif
+
+\i metrics/wilson.sql
 
 -- ---------------------------------------------------------------------------
 -- 1. Route patterns: the ordered stop list a route actually serves.
@@ -46,11 +60,23 @@
 -- ---------------------------------------------------------------------------
 DROP MATERIALIZED VIEW IF EXISTS mv_transfer_survival;  -- from earlier attempts
 
+-- How often each line was seen at each stop, which is all the threshold below
+-- needs. Counted off stop_events rather than through v_observations: the view
+-- joins every event to its schedule row, and counting sightings does not need
+-- the schedule at all. The predicates here are the view's, inlined.
+--
+-- This is the population metrics/transfer_pairs.sql counts, so the pair set
+-- derived here is the pair set the nightly job uses. A baseline that measures
+-- a different set of pairs is not a baseline.
 DROP TABLE IF EXISTS _leg_counts;
 CREATE UNLOGGED TABLE _leg_counts AS
 SELECT city, route_id, stop_id, count(*) AS n
-FROM v_observations
-WHERE recorded_at > now() - make_interval(days => :window_days)
+FROM stop_events
+WHERE schedule_relationship = 0
+  AND arrival_time IS NOT NULL
+  AND arrival_time <= recorded_at
+  AND recorded_at > now() - make_interval(days => :window_days)
+  AND coalesce(trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6])
 GROUP BY 1, 2, 3;
 CREATE UNIQUE INDEX ON _leg_counts (city, route_id, stop_id);
 ANALYZE _leg_counts;
@@ -79,15 +105,10 @@ ANALYZE _pairs;
 -- scan of the whole receiving set per arrival, because an intermediate result
 -- cannot carry an index.
 --
--- Driven from the distinct stops involved, not from the observation set. Read
--- straight off v_observations this took 3.5 hours and never finished: the view
--- joins 11M stop_events to 11M stop_times, these queries then joined
--- stop_times a SECOND time on the identical key to read the scheduled
--- departure, and with work_mem at 16MB both hashes spilled to disk and the
--- backend sat in DataFileRead. Starting from the ~20k (route, stop) pairs that
--- are actually involved turns an 11M x 11M hash into index probes, and the
--- single stop_times join supplies the scheduled time that the second join was
--- being added to fetch.
+-- These two hold the distinct (route, stop) pairs each side of a transfer
+-- involves -- about 20k of them. They are what the leg tables are cut down to,
+-- but NOT what the scan is driven from; see _ev below for why that distinction
+-- is the difference between minutes and hours.
 DROP TABLE IF EXISTS _rec_stops;
 CREATE UNLOGGED TABLE _rec_stops AS
 SELECT DISTINCT city, receiving_route_id AS route_id, receiving_stop_id AS stop_id
@@ -102,64 +123,82 @@ FROM _pairs;
 CREATE UNIQUE INDEX ON _gen_stops (city, route_id, stop_id);
 ANALYZE _gen_stops;
 
--- The predicates below are v_observations inlined: schedule_relationship = 0
--- from the view, is_observed as arrival_time <= recorded_at, and delay_source
+-- One pass over the window with the schedule attached once. Both leg tables
+-- are cut from this.
+--
+-- It has to be its own statement. With _rec_stops present in the same query
+-- the planner drives from it through idx_stop_events_route_stop (city,
+-- route_id, stop_id): ~28k index probes, each of which looks cheap and each of
+-- which walks that stop's whole stored history, because that index carries no
+-- time column and the window predicate can only be applied to the rows it
+-- returns. Then _gen_legs does the same work over again. Reordering the joins
+-- does not change the plan; removing the thing it wants to drive from does.
+-- With nothing but the window predicate available, the scan is sequential, and
+-- stop_times -- the larger of the two tables -- is probed once per event
+-- instead of twice.
+--
+-- Same mistake and same fix as _ev in metrics/transfer_counts.sql, where it
+-- cost 3.0m random buffer reads to build three days.
+--
+-- The predicates are v_observations inlined: schedule_relationship = 0 from
+-- the view, is_observed as arrival_time <= recorded_at, and delay_source
 -- <> 'unknown', which the stop_times match already guarantees once
 -- arrival_time is present.
---
--- st.departure_time is deliberately NOT required to be non-null. A row with no
--- scheduled departure can never be chosen as the intended departure, but it can
--- still be the vehicle actually caught, so dropping it would change the result.
+DROP TABLE IF EXISTS _ev;
+CREATE UNLOGGED TABLE _ev AS
+WITH window_events AS MATERIALIZED (
+    SELECT se.city, se.route_id, se.stop_id, se.start_date, se.trip_id,
+           se.stop_sequence, se.arrival_time, se.departure_time, ct.timezone
+    FROM stop_events se
+    JOIN cities ct ON ct.city = se.city
+    WHERE se.schedule_relationship = 0
+      AND se.arrival_time IS NOT NULL
+      AND se.arrival_time <= se.recorded_at
+      AND se.recorded_at > now() - make_interval(days => :window_days)
+      -- VBB signals cancellation at TRIP level only: the stop rows stay
+      -- SCHEDULED while the trip carries CANCELED. Without this the vehicle
+      -- counts as having run. v_observations filters it; inlining the view's
+      -- predicates by hand is what lost it.
+      AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6])
+)
+SELECT e.city, e.route_id, e.stop_id, e.start_date,
+       e.arrival_time, e.departure_time,
+       ((e.start_date::date + st.arrival_time::interval)
+           AT TIME ZONE e.timezone) AS sched_arr,
+       ((e.start_date::date + st.departure_time::interval)
+           AT TIME ZONE e.timezone) AS sched_dep
+FROM window_events e
+JOIN stop_times st ON st.city = e.city AND st.trip_id = e.trip_id
+                  AND st.stop_id = e.stop_id
+                  AND st.stop_sequence = e.stop_sequence;
+CREATE INDEX ON _ev (city, route_id, stop_id);
+ANALYZE _ev;
+
+-- Receiving side: scheduled and actual departures. sched_dep is deliberately
+-- NOT required to be non-null -- a stop with no scheduled departure can never
+-- be chosen as the intended vehicle, but it can still be the one actually
+-- caught, so dropping it would change the result.
 DROP TABLE IF EXISTS _rec_legs;
 CREATE UNLOGGED TABLE _rec_legs AS
-SELECT se.city, se.route_id, se.stop_id, se.start_date,
-       ((se.start_date::date + st.departure_time::interval)
-           AT TIME ZONE ct.timezone) AS sched_dep,
-       se.departure_time             AS actual_dep
-FROM _rec_stops rs
-JOIN stop_events se ON se.city = rs.city AND se.route_id = rs.route_id
-                   AND se.stop_id = rs.stop_id
-JOIN cities ct ON ct.city = se.city
-JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
-                  AND st.stop_id = se.stop_id
-                  AND st.stop_sequence = se.stop_sequence
-WHERE se.schedule_relationship = 0
-  AND se.departure_time IS NOT NULL
-  AND se.arrival_time IS NOT NULL
-  AND se.arrival_time <= se.recorded_at
-  AND se.recorded_at > now() - make_interval(days => :window_days)
-  -- VBB signals cancellation at TRIP level only: the stop rows stay
-  -- SCHEDULED while the trip carries CANCELED. Without this the vehicle counts
-  -- as having run. v_observations filters it; inlining the view's predicates
-  -- by hand is what lost it.
-  AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6]);
+SELECT e.city, e.route_id, e.stop_id, e.start_date, e.sched_dep,
+       e.departure_time AS actual_dep
+FROM _ev e
+JOIN _rec_stops rs ON rs.city = e.city AND rs.route_id = e.route_id
+                  AND rs.stop_id = e.stop_id
+WHERE e.departure_time IS NOT NULL;
 CREATE INDEX ON _rec_legs (city, route_id, stop_id, start_date, sched_dep);
 CREATE INDEX ON _rec_legs (city, route_id, stop_id, start_date, actual_dep);
 ANALYZE _rec_legs;
 
+-- Generating side: scheduled and actual arrivals.
 DROP TABLE IF EXISTS _gen_legs;
 CREATE UNLOGGED TABLE _gen_legs AS
-SELECT se.city, se.route_id, se.stop_id, se.start_date,
-       ((se.start_date::date + st.arrival_time::interval)
-           AT TIME ZONE ct.timezone) AS scheduled_arrival,
-       se.arrival_time
-FROM _gen_stops gs
-JOIN stop_events se ON se.city = gs.city AND se.route_id = gs.route_id
-                   AND se.stop_id = gs.stop_id
-JOIN cities ct ON ct.city = se.city
-JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
-                  AND st.stop_id = se.stop_id
-                  AND st.stop_sequence = se.stop_sequence
-WHERE se.schedule_relationship = 0
-  AND se.arrival_time IS NOT NULL
-  AND se.arrival_time <= se.recorded_at
-  AND st.arrival_time IS NOT NULL
-  AND se.recorded_at > now() - make_interval(days => :window_days)
-  -- VBB signals cancellation at TRIP level only: the stop rows stay
-  -- SCHEDULED while the trip carries CANCELED. Without this the vehicle counts
-  -- as having run. v_observations filters it; inlining the view's predicates
-  -- by hand is what lost it.
-  AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6]);
+SELECT e.city, e.route_id, e.stop_id, e.start_date,
+       e.sched_arr AS scheduled_arrival, e.arrival_time
+FROM _ev e
+JOIN _gen_stops gs ON gs.city = e.city AND gs.route_id = e.route_id
+                  AND gs.stop_id = e.stop_id
+WHERE e.sched_arr IS NOT NULL;
 CREATE INDEX ON _gen_legs (city, route_id, stop_id);
 ANALYZE _gen_legs;
 
@@ -211,6 +250,16 @@ SELECT city, generating_route_id, generating_stop_id,
                           AND caught_dep <= intended_dep)
              / nullif(count(*) FILTER (WHERE intended_dep IS NOT NULL), 0), 1)
                                                                         AS survival_pct,
+       -- The bound the API ranks on. Here as well as in transfer_rollup.sql
+       -- because the API selects this column, and a rebuild from nothing that
+       -- omits it leaves the journey search querying a table that cannot
+       -- answer it.
+       round((100.0 * wilson_lower(
+                 (count(*) FILTER (WHERE intended_dep IS NOT NULL
+                                     AND caught_dep IS NOT NULL
+                                     AND caught_dep <= intended_dep))::bigint,
+                 (count(*) FILTER (WHERE intended_dep IS NOT NULL))::bigint))::numeric, 1)
+                                                                        AS survival_lo_pct,
        round(avg(extract(epoch FROM (caught_dep - intended_dep)))
              FILTER (WHERE caught_dep > intended_dep))                  AS avg_penalty_s,
        -- How long the timetable means you to stand there: from the moment the
@@ -245,6 +294,7 @@ CREATE INDEX idx_transfer_survival_to
     ON transfer_survival (city, receiving_stop_id);
 ANALYZE transfer_survival;
 
+DROP TABLE IF EXISTS _ev;
 DROP TABLE IF EXISTS _rec_legs;
 DROP TABLE IF EXISTS _gen_legs;
 DROP TABLE IF EXISTS _leg_counts;
