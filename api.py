@@ -222,6 +222,7 @@ def survival(city: str = "berlin", g_route: str = "", g_stop: str = "",
         if cur.fetchone()["ok"]:
             cur.execute("""
                 SELECT evaluated, made, (evaluated - made) AS missed, survival_pct,
+                       survival_lo_pct,
                        avg_penalty_s, service_days
                 FROM transfer_survival
                 WHERE hour_of_day IS NULL AND city = %(city)s
@@ -303,7 +304,7 @@ WITH fwd AS MATERIALIZED (
     WHERE e.city = %(city)s
 ), f1 AS MATERIALIZED (
     SELECT f.city, f.route_id AS r1, f.alight AS x1, f.hops AS hops1, f.mins AS mins1,
-           ts.survival_pct AS s1, ts.evaluated AS n1,
+           ts.survival_pct AS s1, ts.survival_lo_pct AS s1_lo, ts.evaluated AS n1,
            ts.walk_m AS wm1,
            (ts.walk_seconds + coalesce(ts.avg_slack_s, 0))/60.0 AS change1_mins,
            ts.receiving_route_id AS m_route, ts.receiving_stop_id AS m_board
@@ -325,7 +326,7 @@ WITH fwd AS MATERIALIZED (
       AND coalesce(ts.avg_slack_s, 0) <= %(max_slack_s)s
 ), pre AS MATERIALIZED (
     SELECT b.city, ts.generating_route_id AS m_route, ts.generating_stop_id AS m_alight,
-           ts.survival_pct AS s2, ts.evaluated AS n2,
+           ts.survival_pct AS s2, ts.survival_lo_pct AS s2_lo, ts.evaluated AS n2,
            ts.walk_m AS wm2,
            (ts.walk_seconds + coalesce(ts.avg_slack_s, 0))/60.0 AS change2_mins,
            b.route_id AS r3, b.hops AS hops3, b.mins AS mins3
@@ -339,7 +340,8 @@ WITH fwd AS MATERIALIZED (
 ), direct AS (
     SELECT 0 AS transfers, f.route_id AS r1,
            NULL::text AS x1, NULL::text AS r2, NULL::text AS x2, NULL::text AS r3,
-           100.0::numeric AS survival, NULL::bigint AS min_obs,
+           100.0::numeric AS survival, NULL::numeric AS survival_lo,
+           NULL::bigint AS min_obs,
            f.hops, f.mins AS ride_mins, 0::numeric AS walk_m,
            0::numeric AS change_mins,
            -- Minutes into the journey at which each later line is boarded,
@@ -352,7 +354,7 @@ WITH fwd AS MATERIALIZED (
 ), one AS (
     SELECT 1 AS transfers, f.r1, f.x1, b.route_id AS r2,
            NULL::text AS x2, NULL::text AS r3,
-           f.s1 AS survival, f.n1 AS min_obs,
+           f.s1 AS survival, f.s1_lo AS survival_lo, f.n1 AS min_obs,
            f.hops1 + b.hops AS hops, f.mins1 + b.mins AS ride_mins,
            f.wm1 AS walk_m, f.change1_mins AS change_mins,
            f.mins1 + f.change1_mins AS board2_mins, NULL::numeric AS board3_mins
@@ -360,7 +362,9 @@ WITH fwd AS MATERIALIZED (
     JOIN bwd b ON b.city = f.city AND b.route_id = f.m_route AND b.board = f.m_board
 ), two AS (
     SELECT 2 AS transfers, f.r1, f.x1, f.m_route AS r2, p.m_alight AS x2, p.r3,
-           round(f.s1 * p.s2 / 100.0, 1) AS survival, least(f.n1, p.n2) AS min_obs,
+           round(f.s1 * p.s2 / 100.0, 1) AS survival,
+           round(f.s1_lo * p.s2_lo / 100.0, 1) AS survival_lo,
+           least(f.n1, p.n2) AS min_obs,
            f.hops1 + (mx.stop_sequence - mb.stop_sequence) + p.hops3 AS hops,
            f.mins1 + extract(epoch FROM (mx.sched_arr - mb.sched_dep))/60.0
                    + p.mins3 AS ride_mins,
@@ -421,7 +425,7 @@ WITH fwd AS MATERIALIZED (
            r2.route_short_name AS line2, r2.route_type::int AS type2,
            s2.stop_name       AS change2,
            r3.route_short_name AS line3, r3.route_type::int AS type3,
-           j.survival, j.min_obs, j.hops,
+           j.survival, j.survival_lo, j.min_obs, j.hops,
            round(j.ride_mins)                 AS ride_mins,
            round(j.change_mins)               AS change_mins,
            round(j.walk_m)                    AS walk_m,
@@ -434,13 +438,17 @@ WITH fwd AS MATERIALIZED (
     LEFT JOIN stops  s2 ON s2.city = %(city)s AND s2.stop_id  = j.x2
     WHERE j.ride_mins > 0
     ORDER BY j.transfers, r1.route_short_name, r2.route_short_name,
-             r3.route_short_name, j.ride_mins + j.change_mins, j.survival DESC
+             r3.route_short_name, j.ride_mins + j.change_mins,
+             j.survival_lo DESC NULLS LAST
 )
 SELECT * FROM named
 -- Drop the absurd detours. Anything more than twice the quickest journey is
 -- not a travel option a passenger would weigh, however reliable it is.
 WHERE total_mins <= 2 * (SELECT min(total_mins) FROM named)
-ORDER BY total_mins, transfers, survival DESC
+-- Ranked on the lower bound, not the point estimate: a connection seen six
+-- times that worked all six is not better than one measured all month, and
+-- ordering on the headline figure is what put it on top.
+ORDER BY total_mins, transfers, survival_lo DESC NULLS LAST
 LIMIT %(limit)s
 """
 
@@ -478,7 +486,10 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
         # the number does not have.
         "note": ("Survival for a two-transfer journey is the product of its two "
                  "transfer probabilities and assumes they are independent, so it "
-                 "is an upper bound. Journey time is scheduled in-vehicle time "
+                 "is an upper bound. The figure after it is the lower end of the "
+                 "95 percent Wilson interval, which is what the journeys are "
+                 "ranked on: six transfers that all worked say less than two "
+                 "hundred that mostly did. Journey time is scheduled in-vehicle time "
                  "plus, at each change, the walk and the timetabled wait for the "
                  "connecting vehicle."
                  + ("" if hour is None else

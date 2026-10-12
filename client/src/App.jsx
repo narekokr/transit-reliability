@@ -128,7 +128,9 @@ function JourneyRow({ j }) {
   ].filter((l) => l.line);
   const changes = [j.change1, j.change2].filter(Boolean);
   const direct = j.transfers === 0;
-  const v = verdict(direct ? null : j.survival);
+  // Coloured and ranked on the lower bound, so a connection seen six times
+  // cannot look as good as one measured all month.
+  const v = verdict(direct ? null : j.survival_lo);
 
   return (
     <li className="jrow">
@@ -165,8 +167,9 @@ function JourneyRow({ j }) {
           <>
             <span className={`tone-${v.tone} pctsm`}>{j.survival}%</span>
             <div className="muted small">
-              {j.min_obs != null ? `n=${j.min_obs}` : ""}
+              {j.survival_lo != null ? `at least ${j.survival_lo}%` : ""}
             </div>
+            <div className="muted small">{j.min_obs != null ? `n=${j.min_obs}` : ""}</div>
           </>
         )}
       </div>
@@ -313,7 +316,7 @@ function TransferView({ city }) {
   }
 
   const overall = result?.overall;
-  const v = verdict(overall?.survival_pct);
+  const v = verdict(overall?.survival_lo_pct ?? overall?.survival_pct);
 
   // Group the connection list by the line you are arriving on.
   const grouped = useMemo(() => {
@@ -381,6 +384,12 @@ function TransferView({ city }) {
                     {overall.made} of {overall.evaluated} transfers made, across{" "}
                     {overall.service_days} service days
                   </div>
+                  {overall.survival_lo_pct != null && (
+                    <div className="muted small">
+                      at least {overall.survival_lo_pct}% once the sample size is
+                      accounted for (95% Wilson interval)
+                    </div>
+                  )}
                 </div>
               </div>
 
