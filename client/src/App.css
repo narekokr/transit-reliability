@@ -128,3 +128,41 @@ footer { color: var(--muted); font-size: 12.5px; margin-top: 26px; }
 .jsplit { flex-basis: 100%; }
 .jpct { text-align: right; font-variant-numeric: tabular-nums; }
 .pctsm { font-size: 19px; font-weight: 650; }
+
+/* Network view ----------------------------------------------------------- */
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+@media (max-width: 640px) { .compare { grid-template-columns: 1fr; } }
+.ccol { padding: 12px 14px; border: 1px solid var(--grid); border-radius: 12px; }
+.ccol.on { border-color: var(--series-1); }
+.cname { font-weight: 650; margin-bottom: 10px; }
+.facts.stacked { display: block; }
+.facts.stacked > div {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 12px; padding: 4px 0; border-top: 1px solid var(--grid);
+}
+.facts.stacked > div:first-child { border-top: 0; }
+.facts.stacked dd { font-size: 15px; }
+
+.knob .inline {
+  font: inherit; font-size: 13px; padding: 4px 8px; width: 180px;
+  color: var(--ink); background: var(--page);
+  border: 1px solid var(--grid); border-radius: 7px;
+}
+
+table.lines { width: 100%; border-collapse: collapse; margin-top: 12px; }
+table.lines th {
+  text-align: left; font-size: 11.5px; font-weight: 600; color: var(--muted);
+  padding: 0 8px 6px; border-bottom: 1px solid var(--grid); white-space: nowrap;
+}
+table.lines th.r, table.lines td.r { text-align: right; }
+table.lines td {
+  padding: 7px 8px; border-bottom: 1px solid var(--grid); font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+table.lines tbody tr:not(.detail) { cursor: pointer; }
+table.lines tbody tr:not(.detail):hover {
+  background: color-mix(in srgb, var(--series-1) 7%, transparent);
+}
+table.lines tbody tr.on { background: color-mix(in srgb, var(--series-1) 12%, transparent); }
+table.lines tr.detail td { padding: 12px 8px 4px; }
+.chart .bar.tone-good { fill: var(--good); }

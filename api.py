@@ -488,6 +488,108 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
     }
 
 
+@app.get("/api/network")
+def network():
+    """Headline figures for every city, side by side.
+
+    This is the comparison the whole schema exists to make: the same query
+    over the same columns, answered for two feeds that share nothing but the
+    GTFS spec. Any column where the two cities differ for reasons of
+    publishing rather than of service is a finding, not a bug.
+    """
+    with db() as cur:
+        cur.execute("SELECT to_regclass('public.network_summary') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            raise HTTPException(503, "run metrics/network_rollup.sql")
+        cur.execute("SELECT * FROM network_summary ORDER BY city")
+        return cur.fetchall()
+
+
+# Sorting is user-supplied, so the column name cannot be. Whitelisted here and
+# interpolated by name, never by value from the request.
+LINE_SORTS = {
+    "late": "pct_late_5min DESC NULLS LAST",
+    "median": "median_delay_s DESC NULLS LAST",
+    "p95": "p95_delay_s DESC NULLS LAST",
+    "early": "pct_early_1min DESC NULLS LAST",
+    "observations": "observations DESC",
+    "name": "route_short_name",
+}
+
+
+@app.get("/api/lines")
+def lines(city: str = "berlin", q: str = "", mode: int | None = None,
+          min_obs: int = 200, sort: str = "late", limit: int = 60):
+    """Per-line punctuality, filtered and sorted.
+
+    min_obs defaults high on purpose. A line seen twenty times has a median
+    delay, and printing it beside one seen fifty thousand times invites the
+    reader to compare them. half_gap_s is the honest companion: the gap
+    between the median of the line's first half of service days and its
+    second. Large means the headline is one bad afternoon.
+    """
+    if sort not in LINE_SORTS:
+        raise HTTPException(400, f"sort must be one of {', '.join(LINE_SORTS)}")
+    with db() as cur:
+        cur.execute("SELECT to_regclass('public.route_punctuality') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            raise HTTPException(503, "run metrics/network_rollup.sql")
+        cur.execute(
+            f"""
+            SELECT * FROM route_punctuality
+            WHERE city = %(city)s
+              AND observations >= %(min_obs)s
+              AND (%(q)s = '' OR route_short_name ILIKE %(like)s
+                             OR route_long_name  ILIKE %(like)s)
+              AND (%(mode)s::int IS NULL OR route_type = %(mode)s::int)
+            ORDER BY {LINE_SORTS[sort]}
+            LIMIT %(limit)s
+            """,
+            dict(city=city, q=q, like=f"%{q}%", mode=mode,
+                 min_obs=min_obs, limit=limit),
+        )
+        return cur.fetchall()
+
+
+@app.get("/api/line")
+def line(city: str = "berlin", route_id: str = ""):
+    """One line: its headline row and its day shape."""
+    if not route_id:
+        raise HTTPException(400, "route_id is required")
+    with db() as cur:
+        cur.execute("SELECT * FROM route_punctuality WHERE city = %s AND route_id = %s",
+                    (city, route_id))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "no punctuality recorded for that line")
+        cur.execute("""
+            SELECT hour_of_day, observations, median_delay_s, p95_delay_s, pct_late_5min
+            FROM route_punctuality_hourly
+            WHERE city = %s AND route_id = %s ORDER BY hour_of_day
+        """, (city, route_id))
+        return {"line": row, "hourly": cur.fetchall()}
+
+
+@app.get("/api/delays")
+def delays(city: str = "berlin"):
+    """The delay distribution, bucketed in 60-second steps from -5 to +15 min.
+
+    Bucket 0 is everything earlier than -5 min and bucket 21 everything later
+    than +15 min, so the tails are visible as tails rather than dropped.
+    """
+    with db() as cur:
+        cur.execute("SELECT to_regclass('public.delay_histogram') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            raise HTTPException(503, "run metrics/network_rollup.sql")
+        cur.execute("""
+            SELECT bucket, n,
+                   CASE WHEN bucket = 0  THEN NULL ELSE -300 + (bucket - 1) * 60 END AS lo_s,
+                   CASE WHEN bucket = 21 THEN NULL ELSE -300 + bucket * 60 END       AS hi_s
+            FROM delay_histogram WHERE city = %s ORDER BY bucket
+        """, (city,))
+        return cur.fetchall()
+
+
 @app.get("/api/health")
 def health():
     """Cheap liveness check.

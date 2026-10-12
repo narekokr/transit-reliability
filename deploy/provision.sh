@@ -157,6 +157,11 @@ CRON_PRUNE="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_prune.lock 
 # rebuild weekly with it rather than nightly. Sunday, before the daily job.
 CRON_PAIRS="35 2 * * 0 cd $APP_DIR && /usr/bin/flock -n /tmp/transit_pairs.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/transfer_pairs.sql' >> $APP_DIR/logs/transfer_pairs.log 2>&1"
 CRON_COUNTS="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/transfer_counts.sql -f metrics/transfer_rollup.sql' >> $APP_DIR/logs/transfer_counts.log 2>&1"
+# Network punctuality. A median cannot be summed out of daily medians the way
+# a survival rate can be summed out of daily counts, so this one rebuilds the
+# whole window every night. It is a single pass, which is what keeps that
+# affordable; 2m23s locally over 5.7m observations.
+CRON_NETWORK="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_network.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/network_rollup.sql' >> $APP_DIR/logs/network_rollup.log 2>&1"
 # Replace any previous copies of our lines, keep everything else the user has.
 #
 # The `|| true` matters. On a machine with no crontab yet, `crontab -l` exits
@@ -166,9 +171,10 @@ CRON_COUNTS="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.lo
 # static feed silently never refreshed again.
 { sudo -u "$APP_USER" crontab -l 2>/dev/null \
     | grep -v -e refresh_static.py -e prune.py -e journey.sql \
-                -e transfer_pairs.sql -e transfer_counts.sql || true
+                -e transfer_pairs.sql -e transfer_counts.sql \
+                -e network_rollup.sql || true
   echo "$CRON_REFRESH"; echo "$CRON_PRUNE"
-  echo "$CRON_PAIRS";   echo "$CRON_COUNTS" ; } \
+  echo "$CRON_PAIRS";   echo "$CRON_COUNTS"; echo "$CRON_NETWORK" ; } \
   | sudo -u "$APP_USER" crontab -
 
 systemctl enable --now cron

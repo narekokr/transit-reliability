@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import "./App.css";
 
 const API = import.meta.env.VITE_API ?? "http://127.0.0.1:8000";
@@ -410,6 +410,275 @@ function TransferView({ city }) {
   );
 }
 
+
+// Delay distribution. Bars are 60-second buckets; the two end buckets are
+// open-ended, which the labels say rather than pretending the axis stops.
+function DelayHistogram({ rows }) {
+  const max = Math.max(1, ...rows.map((r) => r.n));
+  const H = 140, W = 720, PAD_L = 6, PAD_B = 20, PAD_T = 6;
+  const plot = H - PAD_B;
+  const slot = (W - PAD_L - 6) / Math.max(1, rows.length);
+  const zero = rows.findIndex((r) => r.lo_s === 0);
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img"
+         aria-label="Distribution of arrival delay">
+      {zero >= 0 && (
+        <line x1={PAD_L + zero * slot} y1={PAD_T} x2={PAD_L + zero * slot} y2={plot}
+              className="axis" />
+      )}
+      <line x1={PAD_L} y1={plot} x2={W - 6} y2={plot} className="axis" />
+      {rows.map((r, i) => {
+        const h = ((plot - PAD_T) * r.n) / max;
+        const late = r.lo_s != null && r.lo_s >= 300;
+        const early = r.hi_s != null && r.hi_s <= -60;
+        return (
+          <rect key={r.bucket} x={PAD_L + i * slot + 1} y={plot - h}
+                width={Math.max(2, slot - 2)} height={h} rx="2"
+                className={`bar ${late ? "tone-critical" : early ? "tone-warning" : "tone-good"}`}>
+            <title>
+              {r.lo_s == null ? "earlier than −5 min"
+                : r.hi_s == null ? "later than +15 min"
+                : `${(r.lo_s / 60).toFixed(0)} to ${(r.hi_s / 60).toFixed(0)} min`}
+              {` — ${r.n.toLocaleString()} arrivals`}
+            </title>
+          </rect>
+        );
+      })}
+      {[["−5 min", 0], ["on time", zero], ["+15 min", rows.length - 1]].map(([t, i]) => (
+        i >= 0 ? <text key={t} x={PAD_L + i * slot + slot / 2} y={H - 5}
+                       className="tick" textAnchor="middle">{t}</text> : null
+      ))}
+    </svg>
+  );
+}
+
+// One line's median delay through the day. Seconds, signed, so early service
+// reads as early rather than as a small positive number.
+function HourlyDelay({ rows }) {
+  const byHour = new Map(rows.map((r) => [r.hour_of_day, r]));
+  const vals = rows.map((r) => r.median_delay_s);
+  const hi = Math.max(60, ...vals), lo = Math.min(-60, ...vals);
+  const H = 140, W = 720, PAD_L = 42, PAD_B = 20, PAD_T = 8;
+  const plot = H - PAD_B;
+  const y = (v) => PAD_T + ((hi - v) / (hi - lo)) * (plot - PAD_T);
+  const slot = (W - PAD_L - 6) / 24;
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img"
+         aria-label="Median delay by hour of day">
+      {[hi, 0, lo].map((v) => (
+        <g key={v}>
+          <line x1={PAD_L} y1={y(v)} x2={W - 6} y2={y(v)}
+                className={v === 0 ? "axis" : "grid"} />
+          <text x={PAD_L - 7} y={y(v) + 4} className="tick" textAnchor="end">
+            {Math.round(v / 60)}m
+          </text>
+        </g>
+      ))}
+      {Array.from({ length: 24 }, (_, h) => {
+        const d = byHour.get(h);
+        if (!d) return <rect key={h} x={PAD_L + h * slot + 2} y={y(0) - 1}
+                             width={Math.max(2, slot - 5)} height={2} className="empty" />;
+        const top = Math.min(y(0), y(d.median_delay_s));
+        const hgt = Math.max(2, Math.abs(y(d.median_delay_s) - y(0)));
+        return (
+          <rect key={h} x={PAD_L + h * slot + 2} y={top} width={Math.max(2, slot - 5)}
+                height={hgt} rx="2"
+                className={`bar ${d.median_delay_s > 300 ? "tone-critical"
+                                  : d.median_delay_s > 60 ? "tone-warning" : "tone-good"}`}>
+            <title>{`${String(h).padStart(2, "0")}:00 — median ${d.median_delay_s}s, ${d.pct_late_5min}% over 5 min late, n=${d.observations}`}</title>
+          </rect>
+        );
+      })}
+      {[0, 6, 12, 18, 23].map((h) => (
+        <text key={h} x={PAD_L + h * slot + slot / 2} y={H - 5} className="tick"
+              textAnchor="middle">{String(h).padStart(2, "0")}</text>
+      ))}
+    </svg>
+  );
+}
+
+const secs = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${Math.round(v)}s`);
+
+function NetworkView({ city }) {
+  const [summary, setSummary] = useState(null);
+  const [rows, setRows] = useState([]);
+  const [hist, setHist] = useState([]);
+  const [detail, setDetail] = useState(null);
+  const [q, setQ] = useState("");
+  const [mode, setMode] = useState("");
+  const [sort, setSort] = useState("late");
+  const [minObs, setMinObs] = useState(200);
+  const [error, setError] = useState(null);
+  const debounced = useDebounced(q);
+
+  useEffect(() => {
+    fetch(`${API}/api/network`)
+      .then(async (r) => { const d = await r.json();
+                           if (!r.ok) throw new Error(d.detail ?? "failed"); return d; })
+      .then(setSummary).catch((e) => setError(e.message));
+  }, []);
+
+  useEffect(() => { setDetail(null); }, [city]);
+
+  useEffect(() => {
+    fetch(`${API}/api/delays?city=${city}`)
+      .then((r) => r.json()).then((d) => setHist(Array.isArray(d) ? d : []))
+      .catch(() => setHist([]));
+  }, [city]);
+
+  useEffect(() => {
+    const u = new URLSearchParams({ city, q: debounced, sort, min_obs: minObs, limit: 60 });
+    if (mode !== "") u.set("mode", mode);
+    fetch(`${API}/api/lines?${u}`)
+      .then((r) => r.json()).then((d) => setRows(Array.isArray(d) ? d : []))
+      .catch(() => setRows([]));
+  }, [city, debounced, mode, sort, minObs]);
+
+  function open(r) {
+    if (detail?.line?.route_id === r.route_id) { setDetail(null); return; }
+    fetch(`${API}/api/line?city=${city}&route_id=${encodeURIComponent(r.route_id)}`)
+      .then((r2) => r2.json()).then(setDetail).catch(() => setDetail(null));
+  }
+
+  const modes = useMemo(() => {
+    const seen = new Map();
+    for (const r of rows) if (!seen.has(r.route_type)) seen.set(r.route_type, MODES[r.route_type] ?? r.route_type);
+    return Array.from(seen.entries()).sort((a, b) => String(a[1]).localeCompare(String(b[1])));
+  }, [rows]);
+
+  if (error) return <section className="card"><p className="bad">{error}</p></section>;
+
+  return (
+    <>
+      {summary && (
+        <section className="card">
+          <h2>Both cities, same query</h2>
+          <div className="compare">
+            {summary.map((c) => (
+              <div key={c.city} className={c.city === city ? "ccol on" : "ccol"}>
+                <div className="cname">{c.full_name ?? c.city}</div>
+                <dl className="facts stacked">
+                  <div><dt>Observations</dt><dd>{(c.observations ?? 0).toLocaleString()}</dd></div>
+                  <div><dt>Lines seen</dt><dd>{c.routes} <span className="muted small">over {c.service_days} days</span></dd></div>
+                  <div><dt>Median delay</dt><dd>{secs(c.median_delay_s)}</dd></div>
+                  <div><dt>95th percentile</dt><dd>{secs(c.p95_delay_s)}</dd></div>
+                  <div><dt>More than 5 min late</dt><dd>{c.pct_late_5min}%</dd></div>
+                  <div><dt>More than 1 min early</dt><dd>{c.pct_early_1min}%</dd></div>
+                  <div><dt>Joined to timetable</dt><dd>{c.pct_joined}%</dd></div>
+                  <div><dt>Delay given by the feed</dt><dd>{c.pct_delay_from_feed}%</dd></div>
+                  <div><dt>Ingestion uptime, 24h</dt><dd>{c.uptime_pct ?? "—"}%</dd></div>
+                </dl>
+              </div>
+            ))}
+          </div>
+          <p className="note">
+            Two publishers, one schema, one query. The last two rows are not
+            about service at all: Berlin states a delay for most arrivals and
+            leaves the rest to be derived from the timetable, while Amsterdam
+            states one every time. A comparison that ignored that would be
+            comparing publishing practice and calling it punctuality.
+          </p>
+        </section>
+      )}
+
+      {hist.length > 0 && (
+        <section className="card">
+          <h2>Delay distribution</h2>
+          <DelayHistogram rows={hist} />
+          <p className="note">
+            Every measured arrival in the window, in one-minute buckets. The
+            end bars are open-ended. The shape is why the median is reported
+            beside the 95th percentile: the tail is long in one direction only.
+          </p>
+        </section>
+      )}
+
+      <section className="card">
+        <h2>Lines</h2>
+        <div className="knob">
+          <input className="inline" value={q} placeholder="line number or name"
+                 onChange={(e) => setQ(e.target.value)} />
+          <select value={mode} onChange={(e) => setMode(e.target.value)}>
+            <option value="">every mode</option>
+            {modes.map(([t, name]) => <option key={t} value={t}>{name}</option>)}
+          </select>
+          <select value={sort} onChange={(e) => setSort(e.target.value)}>
+            <option value="late">worst: over 5 min late</option>
+            <option value="median">worst: median delay</option>
+            <option value="p95">worst: 95th percentile</option>
+            <option value="early">most often early</option>
+            <option value="observations">most observed</option>
+            <option value="name">by name</option>
+          </select>
+          <select value={minObs} onChange={(e) => setMinObs(+e.target.value)}>
+            {[50, 200, 1000, 5000].map((n) => (
+              <option key={n} value={n}>at least {n} arrivals</option>
+            ))}
+          </select>
+        </div>
+
+        <table className="lines">
+          <thead>
+            <tr>
+              <th>Line</th><th className="r">Median</th><th className="r">p95</th>
+              <th className="r">&gt;5 min late</th><th className="r">Arrivals</th>
+              <th className="r">Stability</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <Fragment key={r.route_id}>
+                <tr onClick={() => open(r)}
+                    className={detail?.line?.route_id === r.route_id ? "on" : ""}>
+                  <td>
+                    <span className="pill">{r.route_short_name}</span>
+                    <span className="muted small"> {MODES[r.route_type] ?? ""}</span>
+                  </td>
+                  <td className="r">{secs(r.median_delay_s)}</td>
+                  <td className="r">{secs(r.p95_delay_s)}</td>
+                  <td className="r">{r.pct_late_5min}%</td>
+                  <td className="r">{r.observations.toLocaleString()}</td>
+                  <td className="r">
+                    <span className={r.half_gap_s > 120 ? "tone-serious" : "muted"}>
+                      {r.half_gap_s > 120 ? "shaky" : "holds up"}
+                    </span>
+                  </td>
+                </tr>
+                {detail?.line?.route_id === r.route_id && (
+                  <tr className="detail">
+                    <td colSpan="6">
+                      <HourlyDelay rows={detail.hourly} />
+                      <p className="note">
+                        Median delay by hour for {r.route_short_name}, over{" "}
+                        {r.service_days} service days. Halves of those days
+                        disagree by {r.half_gap_s}s, which is the honest
+                        measure of how much the headline above is worth.
+                      </p>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
+            ))}
+          </tbody>
+        </table>
+        {rows.length === 0 && (
+          <p className="muted">
+            Nothing matches. Lower the arrivals threshold, or clear the search.
+          </p>
+        )}
+        <p className="note">
+          Stability splits each line's service days in two and compares the
+          median of one half against the other. A line that is genuinely late
+          lands in the same place twice; one carried by a single bad afternoon
+          does not, however confident its headline looks.
+        </p>
+      </section>
+    </>
+  );
+}
+
 export default function App() {
   const [city, setCity] = useState("berlin");
   const [mode, setMode] = useState("transfer");
@@ -417,16 +686,20 @@ export default function App() {
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
     if (u.get("city")) setCity(u.get("city"));
-    if (u.get("mode") === "journey") setMode("journey");
+    if (["journey", "network"].includes(u.get("mode"))) setMode(u.get("mode"));
   }, []);
 
   return (
     <div className="wrap">
       <header>
-        <h1>{mode === "journey" ? "Which way is worth the risk?" : "Will I make my connection?"}</h1>
+        <h1>{mode === "journey" ? "Which way is worth the risk?"
+             : mode === "network" ? "Two cities in one database"
+             : "Will I make my connection?"}</h1>
         <p className="sub">
           {mode === "journey"
             ? "Journeys with up to two changes, ranked by scheduled time and scored by how often each change has actually worked."
+            : mode === "network"
+            ? "Berlin from VBB and Amsterdam from OVapi, harmonised into one schema and answered by one query. Where the two differ for reasons of publishing rather than of service, that is itself the result."
             : "Measured from real arrivals, not timetables. A connection counts as missed when the vehicle the timetable intended you to catch has already left by the time you could be standing at the stop."}
         </p>
         <div className="cities">
@@ -443,10 +716,15 @@ export default function App() {
           <button className={mode === "journey" ? "on" : ""} onClick={() => setMode("journey")}>
             Plan a journey
           </button>
+          <button className={mode === "network" ? "on" : ""} onClick={() => setMode("network")}>
+            The network
+          </button>
         </div>
       </header>
 
-      {mode === "journey" ? <JourneyView city={city} /> : <TransferView city={city} />}
+      {mode === "journey" ? <JourneyView city={city} />
+        : mode === "network" ? <NetworkView city={city} />
+        : <TransferView city={city} />}
 
       <footer>
         Berlin data from VBB, Amsterdam from OVapi. Survival follows Liu et
