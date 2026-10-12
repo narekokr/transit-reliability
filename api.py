@@ -341,7 +341,11 @@ WITH fwd AS MATERIALIZED (
            NULL::text AS x1, NULL::text AS r2, NULL::text AS x2, NULL::text AS r3,
            100.0::numeric AS survival, NULL::bigint AS min_obs,
            f.hops, f.mins AS ride_mins, 0::numeric AS walk_m,
-           0::numeric AS change_mins
+           0::numeric AS change_mins,
+           -- Minutes into the journey at which each later line is boarded,
+           -- so the hour filter can ask whether that line is running by then
+           -- rather than only whether it runs at the departure hour.
+           NULL::numeric AS board2_mins, NULL::numeric AS board3_mins
     FROM fwd f
     JOIN stops sd ON sd.city = f.city AND sd.stop_id = f.alight
                  AND sd.stop_name = %(dest)s
@@ -350,7 +354,8 @@ WITH fwd AS MATERIALIZED (
            NULL::text AS x2, NULL::text AS r3,
            f.s1 AS survival, f.n1 AS min_obs,
            f.hops1 + b.hops AS hops, f.mins1 + b.mins AS ride_mins,
-           f.wm1 AS walk_m, f.change1_mins AS change_mins
+           f.wm1 AS walk_m, f.change1_mins AS change_mins,
+           f.mins1 + f.change1_mins AS board2_mins, NULL::numeric AS board3_mins
     FROM f1 f
     JOIN bwd b ON b.city = f.city AND b.route_id = f.m_route AND b.board = f.m_board
 ), two AS (
@@ -360,7 +365,11 @@ WITH fwd AS MATERIALIZED (
            f.mins1 + extract(epoch FROM (mx.sched_arr - mb.sched_dep))/60.0
                    + p.mins3 AS ride_mins,
            f.wm1 + p.wm2 AS walk_m,
-           f.change1_mins + p.change2_mins AS change_mins
+           f.change1_mins + p.change2_mins AS change_mins,
+           f.mins1 + f.change1_mins AS board2_mins,
+           f.mins1 + f.change1_mins
+             + extract(epoch FROM (mx.sched_arr - mb.sched_dep))/60.0
+             + p.change2_mins AS board3_mins
     FROM f1 f
     JOIN pre p ON p.city = f.city AND p.m_route = f.m_route
                AND p.r3 <> f.r1
@@ -378,6 +387,28 @@ WITH fwd AS MATERIALIZED (
     SELECT * FROM direct
     UNION ALL SELECT * FROM one
     UNION ALL SELECT * FROM two
+), timed AS (
+    -- Keep only journeys whose lines are running when you would need them.
+    -- Without this the search answers "what connects these stations, ever",
+    -- and a night bus pair wins on scheduled time against lines that actually
+    -- run at nine in the morning. Each leg is checked at the hour it would be
+    -- boarded, not at the departure hour, so a journey that crosses into the
+    -- small hours is judged on where it ends up.
+    SELECT j.* FROM all_j j
+    WHERE %(hour)s::int IS NULL
+       OR (EXISTS (SELECT 1 FROM mv_route_hours h
+                   WHERE h.city = %(city)s AND h.route_id = j.r1
+                     AND h.hour_of_day = %(hour)s::int)
+       AND (j.r2 IS NULL OR EXISTS (
+                   SELECT 1 FROM mv_route_hours h
+                   WHERE h.city = %(city)s AND h.route_id = j.r2
+                     AND h.hour_of_day =
+                         mod((%(hour)s::int * 60 + j.board2_mins)::int / 60, 24)))
+       AND (j.r3 IS NULL OR EXISTS (
+                   SELECT 1 FROM mv_route_hours h
+                   WHERE h.city = %(city)s AND h.route_id = j.r3
+                     AND h.hour_of_day =
+                         mod((%(hour)s::int * 60 + j.board3_mins)::int / 60, 24))))
 ), named AS (
     -- One row per distinct sequence of lines. A big interchange offers the
     -- same line pair on several platforms, and a passenger choosing between
@@ -395,7 +426,7 @@ WITH fwd AS MATERIALIZED (
            round(j.change_mins)               AS change_mins,
            round(j.walk_m)                    AS walk_m,
            round(j.ride_mins + j.change_mins) AS total_mins
-    FROM all_j j
+    FROM timed j
     JOIN routes r1      ON r1.city = %(city)s AND r1.route_id = j.r1
     LEFT JOIN routes r2 ON r2.city = %(city)s AND r2.route_id = j.r2
     LEFT JOIN routes r3 ON r3.city = %(city)s AND r3.route_id = j.r3
@@ -416,12 +447,20 @@ LIMIT %(limit)s
 
 @app.get("/api/journey")
 def journey(city: str = "berlin", origin: str = "", dest: str = "",
-            min_obs: int = 20, max_slack_min: int = 30, limit: int = 40):
-    """Journeys from one station to another, ranked by time, scored by survival."""
+            min_obs: int = 20, max_slack_min: int = 30, limit: int = 40,
+            hour: int | None = None):
+    """Journeys from one station to another, ranked by time, scored by survival.
+
+    hour restricts the result to lines running at that time of day, each leg
+    checked at the hour it would be boarded. Left out, the search ignores the
+    clock, which lets a night bus pair outrank the lines that run in daylight.
+    """
     if not origin or not dest:
         raise HTTPException(400, "origin and dest are required")
     if origin == dest:
         raise HTTPException(400, "origin and dest are the same station")
+    if hour is not None and not 0 <= hour <= 23:
+        raise HTTPException(400, "hour must be between 0 and 23")
     with db() as cur:
         cur.execute("SELECT to_regclass('public.transfer_survival') IS NOT NULL AS ok")
         if not cur.fetchone()["ok"]:
@@ -429,10 +468,11 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
                 503, "transfer_survival has not been built yet; run metrics/journey.sql")
         cur.execute(JOURNEY_SQL, dict(city=city, origin=origin, dest=dest,
                                       min_obs=min_obs, limit=limit,
-                                      max_slack_s=max_slack_min * 60))
+                                      max_slack_s=max_slack_min * 60,
+                                      hour=hour))
         rows = cur.fetchall()
     return {
-        "origin": origin, "dest": dest, "city": city,
+        "origin": origin, "dest": dest, "city": city, "hour": hour,
         "journeys": rows,
         # Said once, here, so the UI can show it rather than imply precision
         # the number does not have.
@@ -440,7 +480,11 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
                  "transfer probabilities and assumes they are independent, so it "
                  "is an upper bound. Journey time is scheduled in-vehicle time "
                  "plus, at each change, the walk and the timetabled wait for the "
-                 "connecting vehicle."),
+                 "connecting vehicle."
+                 + ("" if hour is None else
+                    " Lines are filtered to those running at the chosen hour, but "
+                    "survival is the all-day figure for each change, not that "
+                    "hour's.")),
     }
 
 

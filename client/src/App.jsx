@@ -181,6 +181,9 @@ function JourneyView({ city }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [minObs, setMinObs] = useState(20);
+  // Defaults to now, because "when does this journey happen" has an obvious
+  // answer and leaving it open lets night buses compete with daytime lines.
+  const [hour, setHour] = useState(new Date().getHours());
 
   useEffect(() => { setOrigin(null); setDest(null); setData(null); }, [city]);
 
@@ -189,6 +192,7 @@ function JourneyView({ city }) {
     const q = new URLSearchParams({
       city, origin: origin.stop_name, dest: dest.stop_name, min_obs: minObs,
     });
+    if (hour !== "") q.set("hour", hour);
     setLoading(true); setError(null);
     fetch(`${API}/api/journey?${q}`)
       .then(async (r) => {
@@ -199,7 +203,7 @@ function JourneyView({ city }) {
       .then(setData)
       .catch((e) => { setData(null); setError(e.message); })
       .finally(() => setLoading(false));
-  }, [origin, dest, city, minObs]);
+  }, [origin, dest, city, minObs, hour]);
 
   const best = data?.journeys?.length ? data.journeys : null;
 
@@ -215,12 +219,21 @@ function JourneyView({ city }) {
                          value={dest?.stop_name} onPick={setDest} />
         </div>
         <div className="knob">
-          <label htmlFor="minobs">Ignore transfers seen fewer than</label>
+          <label htmlFor="hour">Departing around</label>
+          <select id="hour" value={hour}
+                  onChange={(e) => setHour(e.target.value === "" ? "" : +e.target.value)}>
+            <option value="">any time</option>
+            {Array.from({ length: 24 }, (_, h) => (
+              <option key={h} value={h}>{String(h).padStart(2, "0")}:00</option>
+            ))}
+          </select>
+          <label htmlFor="minobs">· ignore changes seen fewer than</label>
           <select id="minobs" value={minObs} onChange={(e) => setMinObs(+e.target.value)}>
             {[5, 20, 50, 200].map((n) => <option key={n} value={n}>{n} times</option>)}
           </select>
           <span className="muted small">
-            A connection measured a handful of times carries no weight.
+            Each line is checked at the hour you would board it, so a journey
+            that runs past midnight is judged on where it ends up.
           </span>
         </div>
       </section>

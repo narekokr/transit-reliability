@@ -46,6 +46,31 @@ CREATE INDEX idx_route_patterns_stop ON mv_route_patterns (city, stop_id);
 CREATE INDEX idx_route_patterns_route ON mv_route_patterns (city, route_id, stop_id);
 
 
+-- Which hours of the day each line actually runs.
+--
+-- mv_route_patterns cannot answer this: it carries one representative trip per
+-- route, so it knows the shape of the line and nothing about its service span.
+-- Without this the journey search offers night buses at nine in the morning,
+-- because "what connects these two stations" has no clock in it.
+--
+-- Counted from the timetable rather than from observations: a line that runs
+-- at 03:00 runs at 03:00 whether or not we happened to be collecting then, and
+-- service hours should not move with our uptime. GTFS times run past 24:00 for
+-- after-midnight service, so the hour is taken modulo 24 -- 25:10 is 01:10.
+DROP MATERIALIZED VIEW IF EXISTS mv_route_hours CASCADE;
+CREATE MATERIALIZED VIEW mv_route_hours AS
+SELECT st.city, t.route_id,
+       (floor(extract(epoch FROM coalesce(st.departure_time, st.arrival_time)::interval)
+              / 3600)::int % 24) AS hour_of_day,
+       count(*) AS departures
+FROM stop_times st
+JOIN trips t ON t.city = st.city AND t.trip_id = st.trip_id
+WHERE coalesce(st.departure_time, st.arrival_time) IS NOT NULL
+GROUP BY 1, 2, 3;
+
+CREATE UNIQUE INDEX uq_route_hours ON mv_route_hours (city, route_id, hour_of_day);
+
+
 CREATE TABLE IF NOT EXISTS transfer_pairs (
     city                text NOT NULL,
     generating_route_id text NOT NULL,
