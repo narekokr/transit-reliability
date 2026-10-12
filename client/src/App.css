@@ -93,3 +93,38 @@ input:focus { outline: 2px solid var(--series-1); outline-offset: 1px; }
 .note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; max-width: 70ch; }
 
 footer { color: var(--muted); font-size: 12.5px; margin-top: 26px; }
+
+/* Journey planner ------------------------------------------------------- */
+.tabs { margin-top: 8px; }
+.picker { position: relative; }
+.pair { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
+@media (max-width: 640px) { .pair { grid-template-columns: 1fr; } }
+
+.knob { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.knob label { margin: 0; }
+.knob select {
+  font: inherit; font-size: 13px; padding: 4px 6px; color: var(--ink);
+  background: var(--page); border: 1px solid var(--grid); border-radius: 7px;
+}
+.small { font-size: 12.5px; }
+
+.journeys { list-style: none; margin: 0; padding: 0; display: flex;
+            flex-direction: column; }
+.jrow {
+  display: grid; grid-template-columns: 76px 1fr 72px; gap: 14px;
+  align-items: start; padding: 12px 0; border-top: 1px solid var(--grid);
+}
+.jrow:first-child { border-top: 0; }
+.jtime { font-variant-numeric: tabular-nums; }
+.jtime strong { font-size: 22px; letter-spacing: -.02em; }
+.legs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.legwrap { display: inline-flex; align-items: center; gap: 6px; }
+.pill {
+  display: inline-block; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid var(--axis); font-size: 13px; font-weight: 600;
+}
+.at { display: inline-flex; align-items: center; gap: 5px; }
+.arrow { color: var(--muted); }
+.jsplit { flex-basis: 100%; }
+.jpct { text-align: right; font-variant-numeric: tabular-nums; }
+.pctsm { font-size: 19px; font-weight: 650; }

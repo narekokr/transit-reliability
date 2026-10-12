@@ -28,6 +28,48 @@ function verdict(pct) {
   return { label: "unreliable", tone: "critical" };
 }
 
+// Shared by the station field and the two journey endpoints. scope=all is for
+// journey endpoints, which need not be interchanges; the connection view wants
+// only stations where a transfer has actually been measured.
+function StationPicker({ id, label, placeholder, city, value, onPick, scope = "transfers" }) {
+  const [query, setQuery] = useState(value ?? "");
+  const [open, setOpen] = useState(false);
+  const [hits, setHits] = useState([]);
+  const debounced = useDebounced(query);
+
+  useEffect(() => { setQuery(value ?? ""); }, [value]);
+  useEffect(() => { setHits([]); }, [city]);
+
+  useEffect(() => {
+    if (!open || debounced.length < 2) { setHits([]); return; }
+    const u = `${API}/api/stations?city=${city}&q=${encodeURIComponent(debounced)}&scope=${scope}`;
+    fetch(u).then((r) => r.json()).then((d) => setHits(Array.isArray(d) ? d : []))
+      .catch(() => setHits([]));
+  }, [debounced, city, scope, open]);
+
+  return (
+    <div className="picker">
+      <label htmlFor={id}>{label}</label>
+      <input id={id} value={query} autoComplete="off" placeholder={placeholder}
+             onChange={(e) => { setQuery(e.target.value); setOpen(true); onPick(null); }} />
+      {open && hits.length > 0 && (
+        <ul className="results">
+          {hits.map((s) => (
+            <li key={s.stop_name}>
+              <button onClick={() => { setQuery(s.stop_name); setOpen(false); setHits([]); onPick(s); }}>
+                <span>{s.stop_name}</span>
+                <span className="muted">
+                  {s.routes != null ? `${s.routes} lines` : `${s.transfer_options} connections`}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function HourlyChart({ rows }) {
   const data = useMemo(() => {
     const byHour = new Map(rows.map((r) => [r.hour_of_day, r]));
@@ -76,11 +118,141 @@ function HourlyChart({ rows }) {
   );
 }
 
-export default function App() {
-  const [city, setCity] = useState("berlin");
-  const [query, setQuery] = useState("");
-  const debounced = useDebounced(query);
-  const [stations, setStations] = useState([]);
+// One journey: the lines in order, the changes between them, and what the
+// whole thing is likely to cost.
+function JourneyRow({ j }) {
+  const legs = [
+    { line: j.line1, type: j.type1 },
+    { line: j.line2, type: j.type2 },
+    { line: j.line3, type: j.type3 },
+  ].filter((l) => l.line);
+  const changes = [j.change1, j.change2].filter(Boolean);
+  const direct = j.transfers === 0;
+  const v = verdict(direct ? null : j.survival);
+
+  return (
+    <li className="jrow">
+      <div className="jtime">
+        <strong>{j.total_mins}</strong><span className="muted"> min</span>
+        <div className="muted small">
+          {j.transfers === 0 ? "direct" : j.transfers === 1 ? "1 change" : "2 changes"}
+        </div>
+      </div>
+
+      <div className="legs">
+        {legs.map((l, i) => (
+          <span key={i} className="legwrap">
+            {i > 0 && (
+              <span className="at">
+                <span className="arrow">→</span>
+                <span className="muted small">{changes[i - 1] ?? ""}</span>
+              </span>
+            )}
+            <span className="pill" title={MODES[l.type] ?? ""}>{l.line}</span>
+          </span>
+        ))}
+        <div className="muted small jsplit">
+          {j.ride_mins} min riding
+          {j.change_mins > 0 && ` · ${j.change_mins} min changing`}
+          {j.walk_m > 0 && ` · ${j.walk_m} m on foot`}
+        </div>
+      </div>
+
+      <div className="jpct">
+        {direct ? (
+          <span className="muted small">nothing to miss</span>
+        ) : (
+          <>
+            <span className={`tone-${v.tone} pctsm`}>{j.survival}%</span>
+            <div className="muted small">
+              {j.min_obs != null ? `n=${j.min_obs}` : ""}
+            </div>
+          </>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function JourneyView({ city }) {
+  const [origin, setOrigin] = useState(null);
+  const [dest, setDest] = useState(null);
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [minObs, setMinObs] = useState(20);
+
+  useEffect(() => { setOrigin(null); setDest(null); setData(null); }, [city]);
+
+  useEffect(() => {
+    if (!origin || !dest) { setData(null); return; }
+    const q = new URLSearchParams({
+      city, origin: origin.stop_name, dest: dest.stop_name, min_obs: minObs,
+    });
+    setLoading(true); setError(null);
+    fetch(`${API}/api/journey?${q}`)
+      .then(async (r) => {
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.detail ?? "Request failed");
+        return d;
+      })
+      .then(setData)
+      .catch((e) => { setData(null); setError(e.message); })
+      .finally(() => setLoading(false));
+  }, [origin, dest, city, minObs]);
+
+  const best = data?.journeys?.length ? data.journeys : null;
+
+  return (
+    <>
+      <section className="card">
+        <div className="pair">
+          <StationPicker id="from" label="From" scope="all" city={city}
+                         placeholder="e.g. S Ostkreuz Bhf (Berlin)"
+                         value={origin?.stop_name} onPick={setOrigin} />
+          <StationPicker id="to" label="To" scope="all" city={city}
+                         placeholder="e.g. U Rathaus Steglitz (Berlin)"
+                         value={dest?.stop_name} onPick={setDest} />
+        </div>
+        <div className="knob">
+          <label htmlFor="minobs">Ignore transfers seen fewer than</label>
+          <select id="minobs" value={minObs} onChange={(e) => setMinObs(+e.target.value)}>
+            {[5, 20, 50, 200].map((n) => <option key={n} value={n}>{n} times</option>)}
+          </select>
+          <span className="muted small">
+            A connection measured a handful of times carries no weight.
+          </span>
+        </div>
+      </section>
+
+      {loading && <section className="card"><p className="muted">Searching…</p></section>}
+      {error && <section className="card"><p className="bad">{error}</p></section>}
+
+      {data && !loading && (
+        <section className="card">
+          <h2>{data.origin} → {data.dest}</h2>
+          {!best ? (
+            <p className="muted">
+              No journey found with up to two changes. Either no line connects
+              these stations within the schedule, or every change between them
+              has been seen too few times to measure — try lowering the
+              threshold above.
+            </p>
+          ) : (
+            <>
+              <ol className="journeys">
+                {best.map((j, i) => <JourneyRow key={i} j={j} />)}
+              </ol>
+              <p className="note">{data.note}</p>
+            </>
+          )}
+        </section>
+      )}
+    </>
+  );
+}
+
+function TransferView({ city }) {
   const [station, setStation] = useState(null);
   const [options, setOptions] = useState([]);
   const [picked, setPicked] = useState(null);
@@ -88,19 +260,14 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  useEffect(() => {
-    if (debounced.length < 2) { setStations([]); return; }
-    fetch(`${API}/api/stations?city=${city}&q=${encodeURIComponent(debounced)}`)
-      .then((r) => r.json()).then(setStations).catch(() => setStations([]));
-  }, [debounced, city]);
+  useEffect(() => { setStation(null); setPicked(null); setResult(null); }, [city]);
 
   // Deep link: ?station=...&from=U6&to=221 opens straight on a result, so a
   // specific finding can be sent to someone rather than described.
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
     const st = u.get("station");
-    if (u.get("city")) setCity(u.get("city"));
-    if (st) { setStation({ stop_name: st }); setQuery(st); }
+    if (st) setStation({ stop_name: st });
   }, []);
 
   useEffect(() => {
@@ -146,41 +313,11 @@ export default function App() {
   }, [options]);
 
   return (
-    <div className="wrap">
-      <header>
-        <h1>Will I make my connection?</h1>
-        <p className="sub">
-          Measured from real arrivals, not timetables. A connection counts as
-          missed when the vehicle the timetable intended you to catch has
-          already left by the time you could be standing at the stop.
-        </p>
-        <div className="cities">
-          {["berlin", "amsterdam"].map((c) => (
-            <button key={c} className={c === city ? "on" : ""}
-                    onClick={() => { setCity(c); setStation(null); setPicked(null); setResult(null); }}>
-              {c === "berlin" ? "Berlin" : "Amsterdam"}
-            </button>
-          ))}
-        </div>
-      </header>
-
+    <>
       <section className="card">
-        <label htmlFor="q">Station</label>
-        <input id="q" value={query} autoComplete="off"
-               placeholder="Start typing, e.g. Ostkreuz"
-               onChange={(e) => { setQuery(e.target.value); setStation(null); }} />
-        {stations.length > 0 && !station && (
-          <ul className="results">
-            {stations.map((s) => (
-              <li key={s.stop_name}>
-                <button onClick={() => { setStation(s); setQuery(s.stop_name); }}>
-                  <span>{s.stop_name}</span>
-                  <span className="muted">{s.transfer_options} connections</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        <StationPicker id="q" label="Station" city={city}
+                       placeholder="Start typing, e.g. Ostkreuz"
+                       value={station?.stop_name} onPick={setStation} />
       </section>
 
       {station && (
@@ -256,6 +393,47 @@ export default function App() {
           )}
         </section>
       )}
+    </>
+  );
+}
+
+export default function App() {
+  const [city, setCity] = useState("berlin");
+  const [mode, setMode] = useState("transfer");
+
+  useEffect(() => {
+    const u = new URLSearchParams(window.location.search);
+    if (u.get("city")) setCity(u.get("city"));
+    if (u.get("mode") === "journey") setMode("journey");
+  }, []);
+
+  return (
+    <div className="wrap">
+      <header>
+        <h1>{mode === "journey" ? "Which way is worth the risk?" : "Will I make my connection?"}</h1>
+        <p className="sub">
+          {mode === "journey"
+            ? "Journeys with up to two changes, ranked by scheduled time and scored by how often each change has actually worked."
+            : "Measured from real arrivals, not timetables. A connection counts as missed when the vehicle the timetable intended you to catch has already left by the time you could be standing at the stop."}
+        </p>
+        <div className="cities">
+          {["berlin", "amsterdam"].map((c) => (
+            <button key={c} className={c === city ? "on" : ""} onClick={() => setCity(c)}>
+              {c === "berlin" ? "Berlin" : "Amsterdam"}
+            </button>
+          ))}
+        </div>
+        <div className="cities tabs">
+          <button className={mode === "transfer" ? "on" : ""} onClick={() => setMode("transfer")}>
+            One connection
+          </button>
+          <button className={mode === "journey" ? "on" : ""} onClick={() => setMode("journey")}>
+            Plan a journey
+          </button>
+        </div>
+      </header>
+
+      {mode === "journey" ? <JourneyView city={city} /> : <TransferView city={city} />}
 
       <footer>
         Berlin data from VBB, Amsterdam from OVapi. Survival follows Liu et

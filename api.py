@@ -50,13 +50,39 @@ def cities():
 
 
 @app.get("/api/stations")
-def stations(city: str = "berlin", q: str = Query("", min_length=0), limit: int = 20):
-    """Stations matching a search string that actually host transfers.
+def stations(city: str = "berlin", q: str = Query("", min_length=0), limit: int = 20,
+             scope: str = "transfers"):
+    """Stations matching a search string.
 
     Grouped by name rather than stop_id: a passenger thinks in stations, while
     the feed thinks in platforms, and a big interchange is dozens of stop_ids.
+
+    scope=transfers lists only stations that host a measured transfer, which is
+    what the single-connection view can say anything about. scope=all lists
+    every station some route serves, because a journey's endpoints need not be
+    interchanges -- a terminus hosts no transfer at all and is still somewhere
+    people travel to.
     """
+    if scope not in ("transfers", "all"):
+        raise HTTPException(400, "scope must be 'transfers' or 'all'")
     with db() as cur:
+        if scope == "all":
+            cur.execute(
+                """
+                SELECT s.stop_name,
+                       min(s.stop_lat) AS lat, min(s.stop_lon) AS lon,
+                       count(DISTINCT s.stop_id)      AS platforms,
+                       count(DISTINCT p.route_id)     AS routes
+                FROM mv_route_patterns p
+                JOIN stops s ON s.city = p.city AND s.stop_id = p.stop_id
+                WHERE p.city = %s AND s.stop_name ILIKE %s
+                GROUP BY s.stop_name
+                ORDER BY count(DISTINCT p.route_id) DESC, s.stop_name
+                LIMIT %s
+                """,
+                (city, f"%{q}%", limit),
+            )
+            return cur.fetchall()
         cur.execute(
             """
             SELECT s.stop_name,
