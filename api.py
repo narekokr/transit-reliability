@@ -511,7 +511,8 @@ def network():
     with db() as cur:
         cur.execute("SELECT to_regclass('public.network_summary') IS NOT NULL AS ok")
         if not cur.fetchone()["ok"]:
-            raise HTTPException(503, "run metrics/network_rollup.sql")
+            raise HTTPException(503, "Network punctuality has not been precomputed on "
+                                 "this database yet (metrics/network_rollup.sql).")
         cur.execute("SELECT * FROM network_summary ORDER BY city")
         return cur.fetchall()
 
@@ -544,7 +545,8 @@ def lines(city: str = "berlin", q: str = "", mode: int | None = None,
     with db() as cur:
         cur.execute("SELECT to_regclass('public.route_punctuality') IS NOT NULL AS ok")
         if not cur.fetchone()["ok"]:
-            raise HTTPException(503, "run metrics/network_rollup.sql")
+            raise HTTPException(503, "Network punctuality has not been precomputed on "
+                                 "this database yet (metrics/network_rollup.sql).")
         cur.execute(
             f"""
             SELECT * FROM route_punctuality
@@ -591,7 +593,8 @@ def delays(city: str = "berlin"):
     with db() as cur:
         cur.execute("SELECT to_regclass('public.delay_histogram') IS NOT NULL AS ok")
         if not cur.fetchone()["ok"]:
-            raise HTTPException(503, "run metrics/network_rollup.sql")
+            raise HTTPException(503, "Network punctuality has not been precomputed on "
+                                 "this database yet (metrics/network_rollup.sql).")
         cur.execute("""
             SELECT bucket, n,
                    CASE WHEN bucket = 0  THEN NULL ELSE -300 + (bucket - 1) * 60 END AS lo_s,
