@@ -55,6 +55,29 @@ fi
 apt-get install -y -qq postgresql-17 postgresql-17-postgis-3
 systemctl enable --now postgresql
 
+# Memory configuration. Exactly one of deploy/postgres-{2gb,8gb}.conf is
+# installed as conf.d/10-pg.conf, so which configuration a measurement ran
+# under is one file, and switching is one file plus one restart. PG_CONF
+# selects it; the default matches the machine this script provisions.
+PG_CONF=${PG_CONF:-postgres-8gb.conf}
+PG_ETC=$(dirname "$(sudo -u postgres psql -At -c 'show config_file')")
+install -o postgres -g postgres -m 644 \
+        "$APP_DIR/deploy/$PG_CONF" "$PG_ETC/conf.d/10-pg.conf"
+
+# ALTER SYSTEM writes postgresql.auto.conf in the data directory, which
+# postgres includes *after* postgresql.conf and after conf.d -- so it
+# overrides everything above and appears in neither file anyone would think to
+# read. This server's original shared_buffers and work_mem had arrived that
+# way, invisibly outranking conf.d. Print whatever is there before clearing
+# it, so a re-run that discards a deliberate setting leaves a trace in the log
+# rather than a mystery.
+sudo -u postgres psql -At -c 'show data_directory' \
+  | xargs -I{} sh -c 'grep -v "^#" {}/postgresql.auto.conf 2>/dev/null' \
+  | sed 's/^/  discarding from postgresql.auto.conf: /' || true
+sudo -u postgres psql -q -c 'alter system reset all'
+
+systemctl restart postgresql
+
 log "Configuration"
 if [[ ! -f "$APP_DIR/.env" ]]; then
   cat > "$APP_DIR/.env" <<ENVEOF
@@ -162,6 +185,12 @@ CRON_COUNTS="10 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_journey.lo
 # whole window every night. It is a single pass, which is what keeps that
 # affordable; 2m23s locally over 5.7m observations.
 CRON_NETWORK="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_network.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/network_rollup.sql' >> $APP_DIR/logs/network_rollup.log 2>&1"
+# Per-stop punctuality, for the map. Incremental like the transfer counts and
+# for the same reason: everything it stores is a count or a sum. It runs after
+# them so that a night where the machine is busy delays the map rather than the
+# metric the thesis is named for.
+CRON_STOPS="25 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_stops.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/stop_counts.sql' >> $APP_DIR/logs/stop_counts.log 2>&1"
+
 # Replace any previous copies of our lines, keep everything else the user has.
 #
 # The `|| true` matters. On a machine with no crontab yet, `crontab -l` exits
@@ -172,9 +201,10 @@ CRON_NETWORK="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_network.l
 { sudo -u "$APP_USER" crontab -l 2>/dev/null \
     | grep -v -e refresh_static.py -e prune.py -e journey.sql \
                 -e transfer_pairs.sql -e transfer_counts.sql \
-                -e network_rollup.sql || true
+                -e network_rollup.sql -e stop_counts.sql || true
   echo "$CRON_REFRESH"; echo "$CRON_PRUNE"
-  echo "$CRON_PAIRS";   echo "$CRON_COUNTS"; echo "$CRON_NETWORK" ; } \
+  echo "$CRON_PAIRS";   echo "$CRON_COUNTS"; echo "$CRON_NETWORK"
+  echo "$CRON_STOPS" ; } \
   | sudo -u "$APP_USER" crontab -
 
 systemctl enable --now cron
