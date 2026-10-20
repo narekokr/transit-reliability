@@ -80,6 +80,7 @@ export default function MapView({
   dest = null,
   route = null,
   onPick = null,
+  onClearRoute = null,
 }) {
   const holder = useRef(null);
   const map = useRef(null);
@@ -105,6 +106,10 @@ export default function MapView({
     () => new URLSearchParams(window.location.search).get("station"));
 
   const ramp = dark ? RAMP_DARK : RAMP_LIGHT;
+  // A journey is "shown" only once there is a line to draw, not merely once
+  // two ends are set -- otherwise picking the second end would blank the map
+  // you were picking it on.
+  const journeyShown = picking && route?.length > 1;
 
   // Follow the OS theme while the page is open, so the basemap and the ramp
   // never disagree with the rest of the UI.
@@ -203,6 +208,12 @@ export default function MapView({
     const layer = dataLayer.current;
     if (!layer) return;
     layer.clearLayers();
+    // A drawn journey is a thin line through a field of several hundred dots,
+    // which is the one thing it cannot be read against. The stations step
+    // aside until the journey is cleared -- and because that also removes
+    // everything clickable, the control that brings them back sits next to
+    // the map rather than somewhere further down the page.
+    if (picking && route?.length > 1) return;
     const ring = dark ? "#1a1a19" : "#fcfcfb";
     for (const s of stations) {
       const pct = Number(s.pct_late_5min);
@@ -222,7 +233,7 @@ export default function MapView({
       marker.on("click", () => (picking ? onPick?.(s) : setSelected(s)));
       layer.addLayer(marker);
     }
-  }, [stations, dark, ramp, picking, origin, onPick]);
+  }, [stations, dark, ramp, picking, origin, onPick, route]);
 
   // --- a selected station's transfers, drawn ------------------------------
   useEffect(() => {
@@ -358,31 +369,40 @@ export default function MapView({
             </select>
           </label>
           <span className="small muted">
-            {loading ? "loading…" : `${stations.length} stations in view`}
-            {capped && " (capped — zoom in)"}
+            {journeyShown ? "other stations hidden"
+              : loading ? "loading…"
+              : `${stations.length} stations in view`}
+            {!journeyShown && capped && " (capped — zoom in)"}
           </span>
           {picking && (
             <span className="small maphint">
               {!origin ? "Click a station to set the start."
                 : !dest ? "Now click where you are going."
-                : route?.length ? "Pick another journey below to draw that one instead."
+                : journeyShown ? "Pick another journey below, or"
                 : "Pick a journey below to draw it."}
             </span>
+          )}
+          {journeyShown && onClearRoute && (
+            <button className="linky" onClick={onClearRoute}>clear journey</button>
           )}
         </div>
 
         <div ref={holder} className={picking ? "map mapinline" : "map"} />
 
-        <div className="maplegend">
-          <span className="small muted">More than 5 min late</span>
-          {BINS.map((b, i) => (
-            <span key={b.label} className="legitem">
-              <i style={{ background: ramp[i] }} />
-              <span className="small">{b.label}</span>
-            </span>
-          ))}
-          <span className="small muted">· circle area = arrivals observed</span>
-        </div>
+        {/* Not the hidden attribute: .maplegend sets display:flex, and an
+            author rule beats the user agent's hidden {display:none}. */}
+        {!journeyShown && (
+          <div className="maplegend">
+            <span className="small muted">More than 5 min late</span>
+            {BINS.map((b, i) => (
+              <span key={b.label} className="legitem">
+                <i style={{ background: ramp[i] }} />
+                <span className="small">{b.label}</span>
+              </span>
+            ))}
+            <span className="small muted">· circle area = arrivals observed</span>
+          </div>
+        )}
 
         {error && <p className="bad">{error}</p>}
 

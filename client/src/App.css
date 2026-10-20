@@ -23,7 +23,11 @@ body {
   margin: 0; background: var(--page); color: var(--ink);
   font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-.wrap { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+/* Wider than a pure reading column: three of the four views are a map or a
+   table, and they were losing half the window to margin. Prose inside keeps
+   its own measure -- .sub and .note cap themselves in ch, so sentences do not
+   stretch to the full width just because the page can. */
+.wrap { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
 header { margin-bottom: 22px; }
 h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -.02em; }
 h2 { font-size: 16px; margin: 0 0 14px; }
@@ -171,9 +175,9 @@ table.lines tr.detail td { padding: 12px 8px 4px; }
    The map is the one view that wants more width than the 860px column, so
    it breaks out of it rather than being squeezed into a letterbox. */
 .map {
-  /* The map wants more room than the 860px reading column, so it breaks out
+  /* The map wants more room even than the widened column, so it breaks out
      of it symmetrically without introducing a horizontal scrollbar. */
-  width: min(1180px, calc(100vw - 40px));
+  width: min(1400px, calc(100vw - 40px));
   margin-left: 50%; transform: translateX(-50%);
   height: 580px; margin-top: 14px; border-radius: 12px;
   border: 1px solid var(--grid); background: var(--surface);
@@ -235,5 +239,5 @@ table.lines tr.detail td { padding: 12px 8px 4px; }
 /* Inside the journey card the map is a panel, not a full-bleed figure: it
    keeps the card's width instead of breaking out of the column. */
 .mapinline {
-  width: auto; margin-left: 0; transform: none; height: 440px;
+  width: auto; margin-left: 0; transform: none; height: 520px;
 }

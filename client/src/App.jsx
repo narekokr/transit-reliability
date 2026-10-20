@@ -259,7 +259,13 @@ function JourneyView({ city }) {
   // stops table knows every platform that ever carried the name. So only the
   // changes are looked up.
   useEffect(() => {
-    if (picked == null || !best) { setRoute(null); return; }
+    // origin and dest are checked here, not only picked and best, because
+    // they are cleared a render earlier than the results they belong to:
+    // clearing an end -- or typing a character into either field, which the
+    // picker reports as onPick(null) -- leaves last search's journeys in
+    // place for one render. Reading an end off them then throws and takes the
+    // page down with it.
+    if (picked == null || !best || !origin || !dest) { setRoute(null); return; }
     const j = best[picked];
     const mid = [j.change1, j.change2].filter(Boolean);
     const ends = { [origin.stop_name]: origin, [dest.stop_name]: dest };
@@ -330,7 +336,7 @@ function JourneyView({ city }) {
         </div>
 
         <MapView city={city} picking origin={origin} dest={dest} route={route}
-                 onPick={pickOnMap} />
+                 onPick={pickOnMap} onClearRoute={() => setPicked(null)} />
       </section>
 
       {loading && <section className="card"><p className="muted">Searching…</p></section>}
