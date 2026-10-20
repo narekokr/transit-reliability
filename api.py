@@ -604,6 +604,193 @@ def delays(city: str = "berlin"):
         return cur.fetchall()
 
 
+# ---------------------------------------------------------------------------
+# Map
+#
+# The viewport is a spatial predicate. Panning the map re-runs a bounding-box
+# query against idx_stops_geom rather than filtering a list client-side, which
+# is the only reason a 42,000-stop layer can be served from a 2 GB machine.
+# ---------------------------------------------------------------------------
+
+STATION_LOCATE_SQL = """
+-- Where a station is, by name.
+--
+-- The journey search answers in station names: its changes come out of
+-- transfer_survival as stop_name, because a passenger changes at a station
+-- while the feed only knows platforms. To draw a journey on the map those
+-- names have to become coordinates, which is this.
+--
+-- Centroid of the platforms -- the same read-time grouping /api/map/stops
+-- does, so a station lands in the same pixel whichever endpoint put it there.
+SELECT s.stop_name                                          AS station,
+       round(ST_Y(ST_Centroid(ST_Collect(s.geom)))::numeric, 6) AS lat,
+       round(ST_X(ST_Centroid(ST_Collect(s.geom)))::numeric, 6) AS lon,
+       count(DISTINCT s.stop_id)                            AS platforms
+FROM stops s
+WHERE s.city = %(city)s
+  AND s.stop_name = ANY(%(names)s)
+GROUP BY s.stop_name
+"""
+
+
+@app.get("/api/stations/locate")
+def stations_locate(city: str = "berlin", names: str = ""):
+    """Coordinates for several station names at once, pipe-separated.
+
+    One request rather than one per station: a journey has at most four of
+    them -- origin, up to two changes, destination -- and all four are wanted
+    at the same instant, when a journey is picked.
+
+    Names that match nothing are simply absent from the reply. The caller
+    already has the name and can draw the rest of the journey without them;
+    failing the whole request because one station is unlocatable would lose
+    the three that are.
+    """
+    wanted = [n for n in (names.split("|") if names else []) if n.strip()]
+    if not wanted:
+        return {"city": city, "stations": []}
+    if len(wanted) > 20:
+        raise HTTPException(400, "at most 20 names per request")
+    with db() as cur:
+        cur.execute(STATION_LOCATE_SQL, dict(city=city, names=wanted))
+        rows = cur.fetchall()
+    return {"city": city, "stations": rows}
+
+
+MAP_STOPS_SQL = """
+WITH in_view AS (
+    -- && is the index-assisted bounding-box overlap operator. Written against
+    -- the column directly, not through a CTE holding the envelope, so the
+    -- planner can still reach the GiST index.
+    SELECT st.city, st.stop_id, st.stop_name, st.geom
+    FROM stops st
+    WHERE st.city = %(city)s
+      AND st.geom && ST_MakeEnvelope(%(w)s, %(s)s, %(e)s, %(n)s, 4326)
+), agg AS (
+    -- Platforms are folded into a station here, at read time. The stored key
+    -- stays stop_id, so this grouping cannot orphan history the way a stored
+    -- representative stop does.
+    SELECT v.stop_name,
+           ST_Centroid(ST_Collect(v.geom))  AS centre,
+           count(DISTINCT v.stop_id)        AS platforms,
+           sum(c.observations)              AS observations,
+           count(DISTINCT c.service_day)    AS service_days,
+           sum(c.sum_delay_s)               AS sum_delay_s,
+           sum(c.n_late_5min)               AS n_late_5min,
+           sum(c.n_late_1min)               AS n_late_1min,
+           sum(c.n_early_1min)              AS n_early_1min
+    FROM in_view v
+    JOIN stop_day_counts c ON c.city = v.city AND c.stop_id = v.stop_id
+    WHERE c.service_day >= current_date - %(days)s
+    GROUP BY v.stop_name
+    HAVING sum(c.observations) >= %(min_obs)s
+)
+SELECT stop_name                                   AS station,
+       round(ST_Y(centre)::numeric, 6)             AS lat,
+       round(ST_X(centre)::numeric, 6)             AS lon,
+       platforms, observations, service_days,
+       round(sum_delay_s / observations)::int      AS mean_delay_s,
+       round(100.0 * n_late_5min / observations, 1) AS pct_late_5min,
+       round(100.0 * n_late_1min / observations, 1) AS pct_late_1min,
+       round(100.0 * n_early_1min / observations, 1) AS pct_early_1min
+FROM agg
+-- Busiest first, so a zoomed-out view that hits the cap shows the stations
+-- that carry the most traffic rather than an arbitrary slice.
+ORDER BY observations DESC
+LIMIT %(limit)s
+"""
+
+
+@app.get("/api/map/stops")
+def map_stops(city: str = "berlin", bbox: str = "",
+              days: int = 30, min_obs: int = 50, limit: int = 3000):
+    """Stations inside a bounding box, with punctuality.
+
+    bbox is west,south,east,north in WGS84 degrees -- the map viewport,
+    handed straight to ST_MakeEnvelope.
+
+    days selects the window at request time rather than at build time. That is
+    possible only because everything stored per stop is a count or a sum: the
+    7-day view and the 30-day view are two different sums over the same rows,
+    not two different tables.
+    """
+    with db() as cur:
+        cur.execute("SELECT to_regclass('public.stop_day_counts') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            raise HTTPException(503, "Per-stop punctuality has not been precomputed on "
+                                 "this database yet (metrics/stop_counts.sql).")
+        if not bbox:
+            raise HTTPException(400, "bbox is required: west,south,east,north")
+        try:
+            w, s, e, n = (float(x) for x in bbox.split(","))
+        except ValueError:
+            raise HTTPException(400, "bbox must be four numbers: west,south,east,north")
+        if not (-180 <= w < e <= 180 and -90 <= s < n <= 90):
+            raise HTTPException(400, "bbox is not a valid west,south,east,north box")
+        cur.execute(MAP_STOPS_SQL, dict(city=city, w=w, s=s, e=e, n=n,
+                                        days=days, min_obs=min_obs,
+                                        limit=max(1, min(limit, 8000))))
+        rows = cur.fetchall()
+    return {
+        "city": city, "days": days, "min_obs": min_obs,
+        "count": len(rows), "capped": len(rows) >= min(limit, 8000),
+        "stations": rows,
+    }
+
+
+MAP_STATION_SQL = """
+SELECT rg.route_short_name AS from_line, rg.route_type::int AS from_type,
+       rr.route_short_name AS to_line,   rr.route_type::int AS to_type,
+       sg.stop_name AS from_stop, sr.stop_name AS to_stop,
+       ST_Y(sg.geom)::numeric(9,6) AS from_lat, ST_X(sg.geom)::numeric(9,6) AS from_lon,
+       ST_Y(sr.geom)::numeric(9,6) AS to_lat,   ST_X(sr.geom)::numeric(9,6) AS to_lon,
+       round(p.walk_m)::int AS walk_m, p.walk_seconds,
+       v.evaluated, v.survival_pct, v.survival_lo_pct, v.avg_penalty_s
+FROM transfer_pairs p
+JOIN stops  sg ON sg.city = p.city AND sg.stop_id  = p.generating_stop_id
+JOIN stops  sr ON sr.city = p.city AND sr.stop_id  = p.receiving_stop_id
+JOIN routes rg ON rg.city = p.city AND rg.route_id = p.generating_route_id
+JOIN routes rr ON rr.city = p.city AND rr.route_id = p.receiving_route_id
+JOIN transfer_survival v
+  ON  v.city = p.city
+  AND v.generating_route_id = p.generating_route_id
+  AND v.generating_stop_id  = p.generating_stop_id
+  AND v.receiving_route_id  = p.receiving_route_id
+  AND v.receiving_stop_id   = p.receiving_stop_id
+  AND v.hour_of_day IS NULL
+WHERE p.city = %(city)s
+  AND sg.stop_name = %(station)s
+  AND v.evaluated >= %(min_obs)s
+-- Weakest first. A station's interesting fact is the connection that fails,
+-- not the twenty that work.
+ORDER BY v.survival_lo_pct ASC NULLS LAST, v.evaluated DESC
+LIMIT %(limit)s
+"""
+
+
+@app.get("/api/map/station")
+def map_station(city: str = "berlin", station: str = "",
+                min_obs: int = 20, limit: int = 120):
+    """Every measured transfer at one station, with both ends' coordinates.
+
+    Drawn rather than tabulated, this is what the survival number actually
+    describes: two stops, the walk between them, and how often the connection
+    held. The walking distance is the PostGIS one the metric itself used.
+    """
+    if not station:
+        raise HTTPException(400, "station is required")
+    with db() as cur:
+        cur.execute("SELECT to_regclass('public.transfer_survival') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            raise HTTPException(503, "Transfer survival has not been precomputed on "
+                                 "this database yet (metrics/transfer_rollup.sql).")
+        cur.execute(MAP_STATION_SQL, dict(city=city, station=station,
+                                          min_obs=min_obs,
+                                          limit=max(1, min(limit, 500))))
+        rows = cur.fetchall()
+    return {"city": city, "station": station, "count": len(rows), "transfers": rows}
+
+
 @app.get("/api/health")
 def health():
     """Cheap liveness check.

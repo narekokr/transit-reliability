@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
+import MapView from "./MapView";
 import "./App.css";
 
 const API = import.meta.env.VITE_API ?? "http://127.0.0.1:8000";
@@ -120,7 +121,7 @@ function HourlyChart({ rows }) {
 
 // One journey: the lines in order, the changes between them, and what the
 // whole thing is likely to cost.
-function JourneyRow({ j }) {
+function JourneyRow({ j, selected, onSelect }) {
   const legs = [
     { line: j.line1, type: j.type1 },
     { line: j.line2, type: j.type2 },
@@ -133,7 +134,9 @@ function JourneyRow({ j }) {
   const v = verdict(direct ? null : j.survival_lo);
 
   return (
-    <li className="jrow">
+    <li className={`jrow${selected ? " jsel" : ""}`}
+        onClick={onSelect} aria-pressed={selected}
+        title="Show this journey on the map">
       <div className="jtime">
         <strong>{j.total_mins}</strong><span className="muted"> min</span>
         <div className="muted small">
@@ -187,8 +190,47 @@ function JourneyView({ city }) {
   // Defaults to now, because "when does this journey happen" has an obvious
   // answer and leaving it open lets night buses compete with daytime lines.
   const [hour, setHour] = useState(new Date().getHours());
+  // Which journey is drawn, and the coordinates to draw it with.
+  const [picked, setPicked] = useState(null);
+  const [route, setRoute] = useState(null);
 
   useEffect(() => { setOrigin(null); setDest(null); setData(null); }, [city]);
+  // The first journey is the quickest one, and drawing it without being asked
+  // is what makes the map obviously part of the answer rather than a widget
+  // beside it. Clicking another row replaces it; clicking the drawn one
+  // clears it.
+  useEffect(() => { setPicked(data?.journeys?.length ? 0 : null); }, [data]);
+
+  // ?from=&to= opens a journey directly, the way ?station= opens a station.
+  // Both ends have to be resolved to coordinates before the map can pin them,
+  // which is the same lookup the drawn route uses.
+  const [deepLink] = useState(() => {
+    const u = new URLSearchParams(window.location.search);
+    const from = u.get("from"), to = u.get("to");
+    return from && to ? { from, to } : null;
+  });
+  useEffect(() => {
+    if (!deepLink) return;
+    const q = new URLSearchParams({ city, names: [deepLink.from, deepLink.to].join("|") });
+    fetch(`${API}/api/stations/locate?${q}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((d) => {
+        const at = new Map(d.stations.map((s) => [s.station, s]));
+        const a = at.get(deepLink.from), b = at.get(deepLink.to);
+        if (a) setOrigin({ stop_name: a.station, lat: a.lat, lon: a.lon });
+        if (b) setDest({ stop_name: b.station, lat: b.lat, lon: b.lon });
+      })
+      .catch(() => {});
+  }, [deepLink, city]);
+
+  // Clicking the map fills the same two fields the text boxes fill. Third
+  // click starts a new journey rather than silently moving one end, because
+  // there is no way to tell which end a user meant to replace.
+  const pickOnMap = (s) => {
+    const st = { stop_name: s.station, lat: s.lat, lon: s.lon };
+    if (!origin || dest) { setOrigin(st); setDest(null); }
+    else if (st.stop_name !== origin.stop_name) setDest(st);
+  };
 
   useEffect(() => {
     if (!origin || !dest) { setData(null); return; }
@@ -210,6 +252,38 @@ function JourneyView({ city }) {
 
   const best = data?.journeys?.length ? data.journeys : null;
 
+  // A journey comes back as station *names*; the map needs coordinates. The
+  // two ends already have theirs from whichever picker set them -- asking the
+  // server again would put the pin somewhere slightly different, because the
+  // map centres a station on the platforms it has observations for and the
+  // stops table knows every platform that ever carried the name. So only the
+  // changes are looked up.
+  useEffect(() => {
+    if (picked == null || !best) { setRoute(null); return; }
+    const j = best[picked];
+    const mid = [j.change1, j.change2].filter(Boolean);
+    const ends = { [origin.stop_name]: origin, [dest.stop_name]: dest };
+    const seq = [origin.stop_name, ...mid, dest.stop_name];
+
+    if (!mid.length) {
+      setRoute(seq.map((n) => ({ station: n, ...ends[n] })));
+      return;
+    }
+    let live = true;
+    const q = new URLSearchParams({ city, names: mid.join("|") });
+    fetch(`${API}/api/stations/locate?${q}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((d) => {
+        if (!live) return;
+        const at = new Map(d.stations.map((s) => [s.station, s]));
+        setRoute(seq.map((n) => ({ station: n, ...(ends[n] ?? at.get(n)) })));
+      })
+      // Without the changes there is still a line worth drawing between the
+      // ends, so fall back to that rather than to nothing.
+      .catch(() => live && setRoute(seq.map((n) => ({ station: n, ...ends[n] }))));
+    return () => { live = false; };
+  }, [picked, best, city, origin, dest]);
+
   return (
     <>
       <section className="card">
@@ -218,7 +292,7 @@ function JourneyView({ city }) {
                          placeholder="e.g. S Ostkreuz Bhf (Berlin)"
                          value={origin?.stop_name} onPick={setOrigin} />
           <StationPicker id="to" label="To" scope="all" city={city}
-                         placeholder="e.g. U Rathaus Steglitz (Berlin)"
+                         placeholder="e.g. S+U Rathaus Steglitz (Berlin)"
                          value={dest?.stop_name} onPick={setDest} />
         </div>
         <div className="knob">
@@ -239,6 +313,24 @@ function JourneyView({ city }) {
             that runs past midnight is judged on where it ends up.
           </span>
         </div>
+
+        <div className="knob">
+          <span className="small">
+            <b className="dot" style={{ background: "#1f7a4d" }} />
+            {origin ? origin.stop_name : <span className="muted">no start yet</span>}
+            {"  "}
+            <b className="dot" style={{ background: "#c2410c" }} />
+            {dest ? dest.stop_name : <span className="muted">no destination yet</span>}
+          </span>
+          {(origin || dest) && (
+            <button className="linky" onClick={() => { setOrigin(null); setDest(null); }}>
+              clear both
+            </button>
+          )}
+        </div>
+
+        <MapView city={city} picking origin={origin} dest={dest} route={route}
+                 onPick={pickOnMap} />
       </section>
 
       {loading && <section className="card"><p className="muted">Searching…</p></section>}
@@ -256,8 +348,14 @@ function JourneyView({ city }) {
             </p>
           ) : (
             <>
+              <p className="small muted">
+                Click a journey to draw it on the map above.
+              </p>
               <ol className="journeys">
-                {best.map((j, i) => <JourneyRow key={i} j={j} />)}
+                {best.map((j, i) => (
+                  <JourneyRow key={i} j={j} selected={picked === i}
+                              onSelect={() => setPicked(picked === i ? null : i)} />
+                ))}
               </ol>
               <p className="note">{data.note}</p>
             </>
@@ -695,7 +793,7 @@ export default function App() {
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
     if (u.get("city")) setCity(u.get("city"));
-    if (["journey", "network"].includes(u.get("mode"))) setMode(u.get("mode"));
+    if (["journey", "network", "map"].includes(u.get("mode"))) setMode(u.get("mode"));
   }, []);
 
   return (
@@ -703,12 +801,15 @@ export default function App() {
       <header>
         <h1>{mode === "journey" ? "Which way is worth the risk?"
              : mode === "network" ? "Two cities in one database"
+             : mode === "map" ? "Where the network runs late"
              : "Will I make my connection?"}</h1>
         <p className="sub">
           {mode === "journey"
             ? "Journeys with up to two changes, ranked by scheduled time and scored by how often each change has actually worked."
             : mode === "network"
             ? "Berlin from VBB and Amsterdam from OVapi, harmonised into one schema and answered by one query. Where the two differ for reasons of publishing rather than of service, that is itself the result."
+            : mode === "map"
+            ? "Every station the database has seen, placed by its own coordinates and coloured by how often arrivals there run late. Pick one to see the connections measured at it, drawn rather than described."
             : "Measured from real arrivals, not timetables. A connection counts as missed when the vehicle the timetable intended you to catch has already left by the time you could be standing at the stop."}
         </p>
         <div className="cities">
@@ -728,11 +829,15 @@ export default function App() {
           <button className={mode === "network" ? "on" : ""} onClick={() => setMode("network")}>
             The network
           </button>
+          <button className={mode === "map" ? "on" : ""} onClick={() => setMode("map")}>
+            The map
+          </button>
         </div>
       </header>
 
       {mode === "journey" ? <JourneyView city={city} />
         : mode === "network" ? <NetworkView city={city} />
+        : mode === "map" ? <MapView city={city} />
         : <TransferView city={city} />}
 
       <footer>
