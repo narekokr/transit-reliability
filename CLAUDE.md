@@ -17,7 +17,7 @@ A master's thesis project building a unified PostgreSQL database that ingests re
   - **Configuration A** (e2-small, 2 shared vCPU, 1,960 MB, 96 GB disk) is what every query timing in the midterm report was measured on. Reproduce it with `deploy/postgres-2gb.conf`.
   - **Configuration B** (e2-standard-2, 2 dedicated vCPU, 8 GB, 150 GB disk) has been in force since 2026-10-17. `deploy/postgres-8gb.conf`. Exactly one of the two is installed as `conf.d/10-pg.conf`.
   - Settings applied with `ALTER SYSTEM` land in `postgresql.auto.conf`, which postgres includes *after* `conf.d` and which therefore silently outranks both files. Keep it empty; `provision.sh` does.
-- **Retention is 30 days.** `prune.py` drops older data nightly and it is not archived. This is a decision, not an oversight: the evaluation does not include a 1/2/3-month data-volume axis, whatever the exposé proposed.
+- **Retention is meant to be 30 days**, and nothing is archived. This is a decision, not an oversight: the evaluation does not include a 1/2/3-month data-volume axis, whatever the exposé proposed. But note that no mechanism currently enforces it — `prune.py` only clears unresolved predictions and expired static trips, never old `stop_events` — so the window is still unbounded in practice and the disk is the real limit.
 - **This is a databases thesis,** not a transit thesis. The transit domain is the application; schema design, query performance, and data quality are the contribution.
 
 ## Data Sources
@@ -31,6 +31,12 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 - **Scraper:** Python (gtfs-realtime-bindings, requests, psycopg2)
 - **Frontend:** React (later)
 - **Hosting:** Google Compute Engine VM `instance-20260924-171630` (europe-west1-b), SSH user `narek_okroyan`, app dir `~/Thesis`
+- **Public at https://34.38.66.157** — Caddy terminates TLS and serves the built
+  React bundle from `/var/www/transit`, proxying `/api/*` to uvicorn on
+  loopback (`transit-api.service`). One origin, so there is no CORS in
+  production. The address is a *reserved* static IP, and the certificate is
+  issued for it: letting it go ephemeral would invalidate the certificate.
+  Publish a new frontend with `deploy/publish-web.sh`.
 
 ## Database Schema
 Core table is `stop_events` — one row per observed vehicle-stop interaction:
