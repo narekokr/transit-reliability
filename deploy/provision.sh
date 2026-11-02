@@ -41,7 +41,8 @@ log "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl ca-certificates gnupg lsb-release python3-venv \
-                      python3-pip unzip cron ufw
+                      python3-pip unzip cron ufw openssl \
+                      debian-keyring debian-archive-keyring apt-transport-https
 
 if [[ ! -f /etc/apt/sources.list.d/pgdg.list ]]; then
   install -d /usr/share/postgresql-common/pgdg
@@ -140,8 +141,12 @@ for f in "$APP_DIR"/migrations/*.sql; do apply_once "$f"; done
 log "Python environment"
 sudo -u "$APP_USER" python3 -m venv "$VENV" 2>/dev/null || true
 sudo -u "$APP_USER" "$VENV/bin/pip" install -q --upgrade pip
+# fastapi and uvicorn belong to the API rather than the scrapers, but one venv
+# per machine means every systemd unit names the same interpreter and there is
+# only ever one place a missing import can be.
 sudo -u "$APP_USER" "$VENV/bin/pip" install -q \
-     gtfs-realtime-bindings requests psycopg2-binary
+     gtfs-realtime-bindings requests psycopg2-binary \
+     fastapi uvicorn
 
 log "Static GTFS"
 # refresh_static.py downloads whatever each publisher currently serves and
@@ -155,8 +160,16 @@ sed -e "s|^User=.*|User=$APP_USER|" \
     -e "s|^ExecStart=.*|ExecStart=$PY -u $APP_DIR/scraper_db.py --city %i|" \
     "$APP_DIR/deploy/transit-scraper@.service" \
     > /etc/systemd/system/transit-scraper@.service
+
+sed -e "s|^User=.*|User=$APP_USER|" \
+    -e "s|^WorkingDirectory=.*|WorkingDirectory=$APP_DIR|" \
+    -e "s|^ExecStart=.*|ExecStart=$VENV/bin/uvicorn api:app --host 127.0.0.1 --port 8000 --workers 2|" \
+    "$APP_DIR/deploy/transit-api.service" \
+    > /etc/systemd/system/transit-api.service
+
 systemctl daemon-reload
 systemctl enable --now transit-scraper@berlin transit-scraper@amsterdam
+systemctl enable --now transit-api
 
 log "Scheduled jobs"
 mkdir -p "$APP_DIR/logs"; chown "$APP_USER" "$APP_DIR/logs"
@@ -190,6 +203,10 @@ CRON_NETWORK="40 3 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_network.l
 # them so that a night where the machine is busy delays the map rather than the
 # metric the thesis is named for.
 CRON_STOPS="25 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_stops.lock sh -c 'set -a; . ./.env; set +a; exec psql -v ON_ERROR_STOP=1 -q -f metrics/stop_counts.sql' >> $APP_DIR/logs/stop_counts.log 2>&1"
+# The TLS certificate lives 160 hours, so a renewal that quietly stops working
+# gives days of warning rather than months. Checked every morning; the script
+# exits non-zero when it is running out, which is what makes cron notice.
+CRON_CERT="5 6 * * * cd $APP_DIR && deploy/check-cert.sh >> $APP_DIR/logs/check_cert.log 2>&1"
 
 # Replace any previous copies of our lines, keep everything else the user has.
 #
@@ -201,22 +218,66 @@ CRON_STOPS="25 4 * * * cd $APP_DIR && /usr/bin/flock -n /tmp/transit_stops.lock 
 { sudo -u "$APP_USER" crontab -l 2>/dev/null \
     | grep -v -e refresh_static.py -e prune.py -e journey.sql \
                 -e transfer_pairs.sql -e transfer_counts.sql \
-                -e network_rollup.sql -e stop_counts.sql || true
+                -e network_rollup.sql -e stop_counts.sql \
+                -e check-cert.sh || true
   echo "$CRON_REFRESH"; echo "$CRON_PRUNE"
   echo "$CRON_PAIRS";   echo "$CRON_COUNTS"; echo "$CRON_NETWORK"
-  echo "$CRON_STOPS" ; } \
+  echo "$CRON_STOPS";   echo "$CRON_CERT" ; } \
   | sudo -u "$APP_USER" crontab -
 
 systemctl enable --now cron
 echo "installed cron jobs:"
 sudo -u "$APP_USER" crontab -l
 
+log "Web"
+# Caddy from its own repository rather than Ubuntu's, which lags: asking for
+# the Let's Encrypt "shortlived" profile, and therefore getting a certificate
+# for a bare IP at all, needs a 2026 build.
+if [[ ! -f /etc/apt/sources.list.d/caddy-stable.list ]]; then
+  curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+    | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+    > /etc/apt/sources.list.d/caddy-stable.list
+  apt-get update -qq
+fi
+apt-get install -y -qq caddy
+
+# Which address to serve on and ask for a certificate for. The metadata server
+# knows this machine's own external IP, so a rebuild needs no editing -- but
+# note that the certificate is bound to it: reserve the address as static,
+# because an ephemeral one changes across a stop and leaves Caddy holding a
+# certificate for somebody else's IP.
+SITE_ADDR=${SITE_ADDR:-$(curl -fsS -H "Metadata-Flavor: Google" \
+  http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)}
+
+install -d -o "$APP_USER" -g "$APP_USER" /var/www/transit
+install -d -o caddy -g caddy /var/log/caddy
+sed "s|__SITE_ADDR__|$SITE_ADDR|" "$APP_DIR/deploy/Caddyfile" > /etc/caddy/Caddyfile
+# Catches a broken template before a reload takes the site down, the same way
+# the postgres config is parsed before a restart rather than after one.
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+# validate does not merely parse: it loads the config, which opens the access
+# log. Run as root that creates the file owned by root, and caddy -- which
+# runs as its own user -- then cannot write to it and refuses to start, with a
+# permission error about a directory that is plainly writable. Hand the whole
+# directory back after validating.
+chown -R caddy:caddy /var/log/caddy
+systemctl enable --now caddy
+systemctl reload caddy
+echo "serving on https://$SITE_ADDR"
+echo "upload the built frontend with: deploy/publish-web.sh"
+
 log "Firewall"
 # Postgres is never exposed; reach it from your laptop over an SSH tunnel:
 #   ssh -L 5432:localhost:5432 <user>@<vm-ip>
+# 80 is not only there to redirect to 443: ACME's HTTP-01 challenge is how the
+# certificate gets issued and renewed, so closing it stops renewal and the site
+# goes dark within the week.
 ufw allow OpenSSH >/dev/null
+ufw allow 80/tcp >/dev/null
+ufw allow 443/tcp >/dev/null
 ufw --force enable >/dev/null
-ufw status | head -5
+ufw status | head -8
 
 log "Done"
 systemctl --no-pager --lines=3 status 'transit-scraper@*' || true

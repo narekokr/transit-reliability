@@ -1,0 +1,39 @@
+# The read-only API behind the web app.
+#
+# Until now the only thing that ever started uvicorn was dev.sh, on a laptop,
+# through an SSH tunnel. This runs it on the VM itself, bound to loopback:
+# Caddy is the only thing that talks to it, and the port is not reachable from
+# outside the machine even with the firewall open.
+#
+# Loopback is the point. The API and PostgreSQL are on the same host, so a
+# query crosses no network at all and an API timing is a query timing plus
+# serialisation -- which is what makes the measurements in the evaluation
+# chapter mean anything.
+#
+# Install:
+#   sudo cp deploy/transit-api.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now transit-api
+# Watch:
+#   journalctl -u transit-api -f
+
+[Unit]
+Description=Transit reliability API (uvicorn) -> PostgreSQL
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=narek
+WorkingDirectory=/home/narek/Desktop/FUB/Thesis
+# Two workers for two vCPUs. api.py opens a connection per request and closes
+# it again, so there is no pool to size and no shared state between workers;
+# the ceiling on connections is simply how many requests are in flight.
+ExecStart=/home/narek/Desktop/FUB/Thesis/.venv/bin/uvicorn api:app --host 127.0.0.1 --port 8000 --workers 2
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

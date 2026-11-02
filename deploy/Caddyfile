@@ -1,0 +1,75 @@
+# One HTTPS origin for the whole app: the built React bundle as static files,
+# and /api/* reverse-proxied to uvicorn on loopback.
+#
+# __SITE_ADDR__ is substituted by provision.sh with the machine's own external
+# address, read from the GCE metadata server. Override it with SITE_ADDR=... to
+# pin one explicitly.
+{
+	# WITHOUT THIS THE SITE IS UNREACHABLE, with a TLS "internal error" alert
+	# and no certificate served to anyone.
+	#
+	# Clients do not send SNI for a bare IP address -- there is no name to
+	# send -- so Caddy has to pick a certificate some other way, and it falls
+	# back to the address the connection arrived on. On GCE that is the NIC's
+	# address, which is the *private* 10.132.0.2: the public IP is 1:1 NAT'd
+	# outside the machine and never appears on the interface. So Caddy looked
+	# for a certificate for 10.132.0.2, held one for 34.38.66.157, found no
+	# match and aborted every handshake.
+	#
+	# default_sni names what an SNI-less connection should be treated as, which
+	# puts the lookup back on the address the certificate is actually for.
+	default_sni __SITE_ADDR__
+}
+
+# WHY THERE IS A tls BLOCK BELOW
+#
+# The address here is a bare IP, and until recently no public CA would issue a
+# certificate for one. Let's Encrypt made IP address certificates generally
+# available on 2026-01-15; they are issued only under the "shortlived" profile
+# and are valid for 160 hours, just under seven days. Caddy will not ask for
+# that profile on its own, so naming it is what makes a certificate possible
+# without owning a domain.
+#
+# The short lifetime is the trade. Caddy renews at roughly two thirds of the
+# way through, so about every four and a half days, and a renewal that quietly
+# stops working takes the site off the air within the week rather than within
+# the quarter. deploy/check-cert.sh exists to notice that.
+#
+# IF A DOMAIN IS EVER BOUGHT: point it at this machine, set SITE_ADDR to the
+# name, and delete both the tls block and the default_sni above -- a named site
+# gets SNI like anything else, and ordinary 90-day certificates need no
+# configuration at all. The renewal worry goes away with them.
+__SITE_ADDR__ {
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+		}
+	}
+
+	encode zstd gzip
+
+	# Same origin as the page, so the browser sends no preflight and the API
+	# needs no CORS header. api.py keeps its permissive CORS middleware for
+	# dev.sh, where the Vite server really is a different origin.
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	handle {
+		root * /var/www/transit
+		# Vite fingerprints every asset it emits, so they can be cached hard;
+		# index.html must not be, or a deploy is invisible until the browser
+		# decides otherwise.
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		header /index.html Cache-Control "no-cache"
+		file_server
+	}
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
+	}
+}
