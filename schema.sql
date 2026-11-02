@@ -110,12 +110,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_stop_events_dedup
     ON stop_events (city, start_date, trip_id, stop_id, stop_sequence)
     NULLS NOT DISTINCT;
 
--- Query indexes — these are the ones you'll benchmark later
-CREATE INDEX IF NOT EXISTS idx_stop_events_route_time
-    ON stop_events (city, route_id, recorded_at);
-
+-- Query indexes — these are the ones you'll benchmark later.
+--
+-- (city, route_id, recorded_at) was here and was dropped on 2026-11-02. It had
+-- been scanned zero times in the database's lifetime: every query that windows
+-- on recorded_at also filters by route_id or stop_id, so the planner always
+-- preferred route_stop or stop_time. It had bloated to 13 GB meanwhile. Read
+-- the note below before adding another index that includes recorded_at.
 CREATE INDEX IF NOT EXISTS idx_stop_events_stop_time
     ON stop_events (city, stop_id, recorded_at);
+
+-- WHY AN INDEX ON recorded_at COSTS MORE THAN ITS OWN SIZE
+--
+-- The scraper upserts rather than inserts, and a trip is re-observed many times
+-- as it runs: measured on 2026-11-02, 34 million inserts against 3.57 billion
+-- updates, about 105 per row. recorded_at changes on every one of them, and
+-- because recorded_at is indexed postgres cannot do the update in place (HOT) —
+-- it must append a new entry to *every* index on the table. Only 3.26% of those
+-- updates were HOT. The result was 81 GB of indexes over a 9.6 GB heap, 8.5x.
+--
+-- VACUUM reclaims the dead heap tuples but never returns index space; only a
+-- REINDEX does. So each recorded_at index costs its own bloat plus a share of
+-- the write amplification on all the others. Add one only when a query really
+-- needs it, then check pg_stat_user_indexes.idx_scan to see if it earned it.
 
 -- ============================================
 -- LATER: uncomment to make it a TimescaleDB hypertable

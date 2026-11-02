@@ -18,6 +18,13 @@ A master's thesis project building a unified PostgreSQL database that ingests re
   - **Configuration B** (e2-standard-2, 2 dedicated vCPU, 8 GB, 150 GB disk) has been in force since 2026-10-17. `deploy/postgres-8gb.conf`. Exactly one of the two is installed as `conf.d/10-pg.conf`.
   - Settings applied with `ALTER SYSTEM` land in `postgresql.auto.conf`, which postgres includes *after* `conf.d` and which therefore silently outranks both files. Keep it empty; `provision.sh` does.
 - **Retention is meant to be 30 days**, and nothing is archived. This is a decision, not an oversight: the evaluation does not include a 1/2/3-month data-volume axis, whatever the exposé proposed. But note that no mechanism currently enforces it — `prune.py` only clears unresolved predictions and expired static trips, never old `stop_events` — so the window is still unbounded in practice and the disk is the real limit.
+  Measured on 2026-11-02, though, row volume was never the thing filling the
+  disk: `stop_events` was 90 GB of which only 9.6 GB was heap. Because the
+  scraper upserts and `recorded_at` is indexed, 96.7% of 3.57 billion updates
+  could not be HOT, and the indexes had bloated to 8.5x the data. Dropping two
+  that `pg_stat_user_indexes` showed had never once been scanned returned 28 GB
+  in two seconds. Before deleting any rows for space, look at index bloat
+  first, and see the note in `schema.sql` next to `idx_stop_events_stop_time`.
 - **This is a databases thesis,** not a transit thesis. The transit domain is the application; schema design, query performance, and data quality are the contribution.
 
 ## Data Sources
