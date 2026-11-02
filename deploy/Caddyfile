@@ -60,3 +60,15 @@ __SITE_ADDR__ {
 www.__SITE_ADDR__ {
 	redir https://__SITE_ADDR__{uri} permanent
 }
+
+# The app lived on this bare IP until 2026-11-02 and the address is still in
+# the git history, in older CLAUDE.md revisions, and in anyone's bookmarks.
+# There is no certificate for it any more, so https://34.38.66.157 fails at the
+# handshake and cannot be rescued here -- fixing that would mean reintroducing
+# the shortlived IP certificate this commit exists to remove. But port 80 needs
+# no certificate, so an http:// visit can at least be told where the app went
+# instead of dead-ending. Scheme is pinned to http:// deliberately: this block
+# must never try to serve TLS.
+http://34.38.66.157 {
+	redir https://__SITE_ADDR__{uri} permanent
+}

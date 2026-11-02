@@ -38,12 +38,22 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 - **Scraper:** Python (gtfs-realtime-bindings, requests, psycopg2)
 - **Frontend:** React (later)
 - **Hosting:** Google Compute Engine VM `instance-20260924-171630` (europe-west1-b), SSH user `narek_okroyan`, app dir `~/Thesis`
-- **Public at https://34.38.66.157** — Caddy terminates TLS and serves the built
-  React bundle from `/var/www/transit`, proxying `/api/*` to uvicorn on
-  loopback (`transit-api.service`). One origin, so there is no CORS in
-  production. The address is a *reserved* static IP, and the certificate is
-  issued for it: letting it go ephemeral would invalidate the certificate.
-  Publish a new frontend with `deploy/publish-web.sh`.
+- **Public at https://berdam.dev** (`www.` redirects to it) — Caddy terminates
+  TLS and serves the built React bundle from `/var/www/transit`, proxying
+  `/api/*` to uvicorn on loopback (`transit-api.service`). One origin, so there
+  is no CORS in production. Publish a new frontend with `deploy/publish-web.sh`;
+  the bundle calls `/api` relatively, so it is hostname-agnostic and needs no
+  rebuild if the domain changes.
+- The domain is registered at Name.com (free first year via the GitHub Student
+  Developer Pack, then renews at list price — **it is not free after 2027-11**).
+  An A record for `@` and one for `www` point at `34.38.66.157`, which is a
+  *reserved* static IP; if it goes ephemeral the records break.
+- It was served on the bare IP until 2026-11-02, on Let's Encrypt IP-address
+  certificates that live only 160 hours. On a hostname it gets ordinary 90-day
+  certificates renewed unattended at day 60, so `deploy/check-cert.sh` and its
+  cron are now a backstop rather than a tripwire. `https://34.38.66.157` no
+  longer works and cannot be made to: there is no certificate for the IP any
+  more. `http://34.38.66.157` redirects here.
 
 ## Database Schema
 Core table is `stop_events` — one row per observed vehicle-stop interaction:
