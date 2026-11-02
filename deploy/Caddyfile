@@ -1,56 +1,35 @@
 # One HTTPS origin for the whole app: the built React bundle as static files,
 # and /api/* reverse-proxied to uvicorn on loopback.
 #
-# __SITE_ADDR__ is substituted by provision.sh with the machine's own external
-# address, read from the GCE metadata server. Override it with SITE_ADDR=... to
-# pin one explicitly.
-{
-	# WITHOUT THIS THE SITE IS UNREACHABLE, with a TLS "internal error" alert
-	# and no certificate served to anyone.
-	#
-	# Clients do not send SNI for a bare IP address -- there is no name to
-	# send -- so Caddy has to pick a certificate some other way, and it falls
-	# back to the address the connection arrived on. On GCE that is the NIC's
-	# address, which is the *private* 10.132.0.2: the public IP is 1:1 NAT'd
-	# outside the machine and never appears on the interface. So Caddy looked
-	# for a certificate for 10.132.0.2, held one for 34.38.66.157, found no
-	# match and aborted every handshake.
-	#
-	# default_sni names what an SNI-less connection should be treated as, which
-	# puts the lookup back on the address the certificate is actually for.
-	default_sni __SITE_ADDR__
-}
-
-# WHY THERE IS A tls BLOCK BELOW
+# __SITE_ADDR__ is substituted by provision.sh, which defaults to berdam.dev.
+# Override it with SITE_ADDR=... to serve somewhere else.
 #
-# The address here is a bare IP, and until recently no public CA would issue a
-# certificate for one. Let's Encrypt made IP address certificates generally
-# available on 2026-01-15; they are issued only under the "shortlived" profile
-# and are valid for 160 hours, just under seven days. Caddy will not ask for
-# that profile on its own, so naming it is what makes a certificate possible
-# without owning a domain.
+# There is deliberately no tls block and no global options block. Caddy asks
+# Let's Encrypt for an ordinary 90-day certificate the first time it starts and
+# renews it at about day 60, with nobody watching.
 #
-# The short lifetime is the trade. Caddy renews at roughly two thirds of the
-# way through, so about every four and a half days, and a renewal that quietly
-# stops working takes the site off the air within the week rather than within
-# the quarter. deploy/check-cert.sh exists to notice that.
+# THIS USED TO BE MUCH MORE DELICATE. Until 2026-11-02 the site was a bare IP
+# address, which needed two workarounds that are now gone:
 #
-# IF A DOMAIN IS EVER BOUGHT: point it at this machine, set SITE_ADDR to the
-# name, and delete both the tls block and the default_sni above -- a named site
-# gets SNI like anything else, and ordinary 90-day certificates need no
-# configuration at all. The renewal worry goes away with them.
+#   - an explicit "shortlived" ACME profile, because that is the only profile
+#     Let's Encrypt issues IP-address certificates under, and they live 160
+#     hours -- just under a week. A renewal that quietly stopped working took
+#     the site off the air within days rather than within the quarter.
+#   - a default_sni global option, because clients send no SNI for a bare IP.
+#     Caddy fell back to the address the connection arrived on, which on GCE is
+#     the *private* NIC address (10.132.0.2 -- the public IP is 1:1 NAT'd and
+#     never appears on the interface), found no certificate for it, and aborted
+#     every single handshake with a TLS "internal error".
+#
+# A hostname gets SNI like anything else, so both are unnecessary, and so is
+# the urgency behind deploy/check-cert.sh.
 __SITE_ADDR__ {
-	tls {
-		issuer acme https://acme-v02.api.letsencrypt.org/directory {
-			profile shortlived
-		}
-	}
-
 	encode zstd gzip
 
 	# Same origin as the page, so the browser sends no preflight and the API
 	# needs no CORS header. api.py keeps its permissive CORS middleware for
-	# dev.sh, where the Vite server really is a different origin.
+	# dev.sh, where the Vite server really is a different origin, and for a
+	# frontend hosted on Vercel calling this host directly.
 	handle /api/* {
 		reverse_proxy 127.0.0.1:8000
 	}
@@ -72,4 +51,12 @@ __SITE_ADDR__ {
 			roll_keep 3
 		}
 	}
+}
+
+# One canonical hostname. Serving the app on both would split the access log
+# and make every shared link ambiguous, so www is a redirect, not a second
+# copy. Caddy gets a certificate for this name too, which is why the www DNS
+# record has to exist before this block does.
+www.__SITE_ADDR__ {
+	redir https://__SITE_ADDR__{uri} permanent
 }

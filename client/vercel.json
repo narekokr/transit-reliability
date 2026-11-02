@@ -1,5 +1,8 @@
 {
   "rewrites": [
-    { "source": "/api/:path*", "destination": "https://34.38.66.157/api/:path*" }
+    {
+      "source": "/api/:path*",
+      "destination": "https://berdam.dev/api/:path*"
+    }
   ]
 }

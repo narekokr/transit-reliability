@@ -3,23 +3,20 @@
 #
 #   deploy/check-cert.sh [address]
 #
-# The certificate is a Let's Encrypt IP-address certificate, which lives 160
-# hours -- just under seven days. Caddy renews at about two thirds of that, so
-# a healthy machine never drops below roughly 55 hours remaining. Anything
-# lower means renewal has been failing for a day or more, and there is less
-# than a weekend to notice before the site stops answering.
+# The certificate is an ordinary Let's Encrypt 90-day certificate, renewed by
+# Caddy at around day 60, so a healthy machine never drops below roughly 30
+# days (720h) remaining. Below 14 days renewal has been failing for a fortnight
+# and wants looking at -- but there is no longer any great hurry.
+#
+# This mattered much more before 2026-11-02, when the site was a bare IP on a
+# 160-hour certificate and a broken renewal went dark inside a week.
 #
 # Exits non-zero below WARN_HOURS so cron mails on it, and so it can be used as
 # a check rather than only read.
 set -euo pipefail
 
-WARN_HOURS=${WARN_HOURS:-48}
-META="http://metadata.google.internal/computeMetadata/v1/instance"
-ADDR=${1:-${SITE_ADDR:-}}
-if [[ -z "$ADDR" ]]; then
-  ADDR=$(curl -fsS -H "Metadata-Flavor: Google" \
-         "$META/network-interfaces/0/access-configs/0/external-ip")
-fi
+WARN_HOURS=${WARN_HOURS:-336}   # 14 days
+ADDR=${1:-${SITE_ADDR:-berdam.dev}}
 
 # SNI is defined for host names, not addresses: sending it for an IP is wrong
 # and some servers reject it. Caddy matches the IP site without it.

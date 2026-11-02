@@ -242,17 +242,20 @@ if [[ ! -f /etc/apt/sources.list.d/caddy-stable.list ]]; then
 fi
 apt-get install -y -qq caddy
 
-# Which address to serve on and ask for a certificate for. The metadata server
-# knows this machine's own external IP, so a rebuild needs no editing -- but
-# note that the certificate is bound to it: reserve the address as static,
-# because an ephemeral one changes across a stop and leaves Caddy holding a
-# certificate for somebody else's IP.
-SITE_ADDR=${SITE_ADDR:-$(curl -fsS -H "Metadata-Flavor: Google" \
-  http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)}
+# Which hostname to serve on and ask for a certificate for.
+#
+# Caddy cannot get a certificate until this name resolves to this machine:
+# Let's Encrypt has to reach it on port 80 or 443 to prove you control it. So
+# point the A record first and provision second. A failure here is harmless
+# and retried, it just means no certificate yet.
+#
+# www.$SITE_ADDR must resolve here too -- the Caddyfile redirects it, and Caddy
+# asks for a certificate covering it. Drop that block if you do not want www.
+SITE_ADDR=${SITE_ADDR:-berdam.dev}
 
 install -d -o "$APP_USER" -g "$APP_USER" /var/www/transit
 install -d -o caddy -g caddy /var/log/caddy
-sed "s|__SITE_ADDR__|$SITE_ADDR|" "$APP_DIR/deploy/Caddyfile" > /etc/caddy/Caddyfile
+sed "s|__SITE_ADDR__|$SITE_ADDR|g" "$APP_DIR/deploy/Caddyfile" > /etc/caddy/Caddyfile
 # Catches a broken template before a reload takes the site down, the same way
 # the postgres config is parsed before a restart rather than after one.
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
