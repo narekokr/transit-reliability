@@ -5,8 +5,8 @@ import "leaflet/dist/leaflet.css";
 const API = import.meta.env.VITE_API ?? "http://127.0.0.1:8000";
 
 const CITIES = {
-  berlin:    { centre: [52.5200, 13.4050], zoom: 12 },
-  amsterdam: { centre: [52.3720,  4.8940], zoom: 12 },
+  berlin:    { label: "Berlin",    centre: [52.5200, 13.4050], zoom: 12 },
+  amsterdam: { label: "Amsterdam", centre: [52.3720,  4.8940], zoom: 12 },
 };
 
 // Fixed thresholds, not quantiles. Quantile breaks would make the same colour
@@ -81,6 +81,7 @@ export default function MapView({
   route = null,
   onPick = null,
   onClearRoute = null,
+  onCity = null,
 }) {
   const holder = useRef(null);
   const map = useRef(null);
@@ -352,6 +353,22 @@ export default function MapView({
     <>
       <section>
         <div className="knob">
+          {/* Crossing cities is a map action, so it belongs on the map and not
+              only in the page header, which is a scroll away once you have
+              panned somewhere. It is the header's control, not a second piece
+              of state: both set the same city. */}
+          {onCity && (
+            <span className="cityswitch">
+              <span className="small muted">City</span>
+              {Object.entries(CITIES).map(([c, { label }]) => (
+                <button key={c} className={c === city ? "on" : ""}
+                        aria-pressed={c === city}
+                        onClick={() => onCity(c)}>
+                  {label}
+                </button>
+              ))}
+            </span>
+          )}
           <label>
             Window{" "}
             <select value={days} onChange={(e) => setDays(Number(e.target.value))}>

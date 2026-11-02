@@ -29,6 +29,26 @@ function verdict(pct) {
   return { label: "unreliable", tone: "critical" };
 }
 
+// What the empty fields suggest, per city. A Berlin example while Amsterdam
+// is selected is worse than no example at all, because the pickers only ever
+// match within the city you are in -- typing the suggestion would find
+// nothing. Every name here is one the scraper has seen and the station field
+// one with measured transfers; the journey pair returns results at min_obs=20.
+const EXAMPLES = {
+  berlin: {
+    from: "S Ostkreuz Bhf (Berlin)",
+    to: "S+U Rathaus Steglitz (Berlin)",
+    station: "Ostkreuz",
+  },
+  amsterdam: {
+    from: "Amsterdam, Centraal Station",
+    to: "Amsterdam, Amstelstation",
+    station: "Sloterdijk",
+  },
+};
+// ?city= comes off the query string, so it need not be one of the two.
+const examplesFor = (city) => EXAMPLES[city] ?? EXAMPLES.berlin;
+
 // Shared by the station field and the two journey endpoints. scope=all is for
 // journey endpoints, which need not be interchanges; the connection view wants
 // only stations where a transfer has actually been measured.
@@ -180,7 +200,7 @@ function JourneyRow({ j, selected, onSelect }) {
   );
 }
 
-function JourneyView({ city }) {
+function JourneyView({ city, onCity }) {
   const [origin, setOrigin] = useState(null);
   const [dest, setDest] = useState(null);
   const [data, setData] = useState(null);
@@ -295,10 +315,10 @@ function JourneyView({ city }) {
       <section className="card">
         <div className="pair">
           <StationPicker id="from" label="From" scope="all" city={city}
-                         placeholder="e.g. S Ostkreuz Bhf (Berlin)"
+                         placeholder={`e.g. ${examplesFor(city).from}`}
                          value={origin?.stop_name} onPick={setOrigin} />
           <StationPicker id="to" label="To" scope="all" city={city}
-                         placeholder="e.g. S+U Rathaus Steglitz (Berlin)"
+                         placeholder={`e.g. ${examplesFor(city).to}`}
                          value={dest?.stop_name} onPick={setDest} />
         </div>
         <div className="knob">
@@ -336,7 +356,8 @@ function JourneyView({ city }) {
         </div>
 
         <MapView city={city} picking origin={origin} dest={dest} route={route}
-                 onPick={pickOnMap} onClearRoute={() => setPicked(null)} />
+                 onPick={pickOnMap} onClearRoute={() => setPicked(null)}
+                 onCity={onCity} />
       </section>
 
       {loading && <section className="card"><p className="muted">Searching…</p></section>}
@@ -436,7 +457,7 @@ function TransferView({ city }) {
     <>
       <section className="card">
         <StationPicker id="q" label="Station" city={city}
-                       placeholder="Start typing, e.g. Ostkreuz"
+                       placeholder={`Start typing, e.g. ${examplesFor(city).station}`}
                        value={station?.stop_name} onPick={setStation} />
       </section>
 
@@ -841,9 +862,9 @@ export default function App() {
         </div>
       </header>
 
-      {mode === "journey" ? <JourneyView city={city} />
+      {mode === "journey" ? <JourneyView city={city} onCity={setCity} />
         : mode === "network" ? <NetworkView city={city} />
-        : mode === "map" ? <MapView city={city} />
+        : mode === "map" ? <MapView city={city} onCity={setCity} />
         : <TransferView city={city} />}
 
       <footer>
