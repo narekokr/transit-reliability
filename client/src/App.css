@@ -27,7 +27,7 @@ body {
    table, and they were losing half the window to margin. Prose inside keeps
    its own measure -- .sub and .note cap themselves in ch, so sentences do not
    stretch to the full width just because the page can. */
-.wrap { max-width: 1120px; margin: 0 auto; padding: 32px 20px 64px; }
+.wrap { max-width: 1320px; margin: 0 auto; padding: 32px 20px 64px; }
 header { margin-bottom: 22px; }
 h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -.02em; }
 h2 { font-size: 16px; margin: 0 0 14px; }
@@ -96,7 +96,33 @@ input:focus { outline: 2px solid var(--series-1); outline-offset: 1px; }
 .chart .bar.tone-critical { fill: var(--critical); }
 .note { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; max-width: 70ch; }
 
-footer { color: var(--muted); font-size: 12.5px; margin-top: 26px; }
+footer {
+  color: var(--muted); font-size: 12.5px;
+  margin-top: 44px; padding-top: 22px; border-top: 1px solid var(--grid);
+}
+/* Three even columns on a desktop, stacked below the width where they would
+   start producing two-word lines. */
+.footcols {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 34px;
+}
+@media (max-width: 760px) { .footcols { grid-template-columns: 1fr; gap: 18px; } }
+.footcols h2 {
+  font-size: 12.5px; font-weight: 600; color: var(--ink-2);
+  margin: 0 0 5px; letter-spacing: 0;
+}
+.footcols p { margin: 0; line-height: 1.6; max-width: 46ch; }
+.footcols b { font-weight: 600; color: var(--ink-2); }
+footer a { color: var(--ink-2); text-decoration: underline; text-underline-offset: 2px; }
+footer a:hover { color: var(--ink); }
+/* The caveat is the one thing in the footer a reader should not skim past,
+   so it sits apart from the columns rather than becoming a fourth one. */
+/* The rule is on the wrapper so it spans the column, while the text inside
+   keeps a readable measure. Putting both on one element made the border stop
+   wherever 78ch happened to land, which read as a mistake. */
+.footnote {
+  margin: 20px 0 0; padding-top: 14px; border-top: 1px solid var(--grid);
+}
+.footnote p { margin: 0; max-width: 78ch; line-height: 1.6; }
 
 /* Journey planner ------------------------------------------------------- */
 .tabs { margin-top: 8px; }
@@ -172,14 +198,16 @@ table.lines tr.detail td { padding: 12px 8px 4px; }
 .chart .bar.tone-good { fill: var(--good); }
 
 /* ---- map ---------------------------------------------------------------
-   The map is the one view that wants more width than the 860px column, so
-   it breaks out of it rather than being squeezed into a letterbox. */
+   The map is the landing view and the one thing that wants more width than
+   the 1320px text column, so it breaks out of it symmetrically rather than
+   being squeezed into a letterbox. The 50%/-50% pair is what centres a
+   wider-than-parent block; calc(100vw - 40px) is the cap that keeps it from
+   introducing a horizontal scrollbar on a narrow window. Keep this larger
+   than .wrap's max-width or the breakout stops being visible. */
 .map {
-  /* The map wants more room even than the widened column, so it breaks out
-     of it symmetrically without introducing a horizontal scrollbar. */
-  width: min(1400px, calc(100vw - 40px));
+  width: min(1600px, calc(100vw - 40px));
   margin-left: 50%; transform: translateX(-50%);
-  height: 580px; margin-top: 14px; border-radius: 12px;
+  height: 620px; margin-top: 14px; border-radius: 12px;
   border: 1px solid var(--grid); background: var(--surface);
   z-index: 0;  /* keep Leaflet's panes under the page chrome */
 }

@@ -815,7 +815,10 @@ function NetworkView({ city }) {
 
 export default function App() {
   const [city, setCity] = useState("berlin");
-  const [mode, setMode] = useState("transfer");
+  // The map is the landing view: it shows both cities' worth of real data
+  // without the visitor having to pick two stations first, which is what a
+  // demo needs. ?mode= below still overrides it.
+  const [mode, setMode] = useState("map");
 
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
@@ -847,6 +850,9 @@ export default function App() {
           ))}
         </div>
         <div className="cities tabs">
+          <button className={mode === "map" ? "on" : ""} onClick={() => setMode("map")}>
+            The map
+          </button>
           <button className={mode === "transfer" ? "on" : ""} onClick={() => setMode("transfer")}>
             One connection
           </button>
@@ -855,9 +861,6 @@ export default function App() {
           </button>
           <button className={mode === "network" ? "on" : ""} onClick={() => setMode("network")}>
             The network
-          </button>
-          <button className={mode === "map" ? "on" : ""} onClick={() => setMode("map")}>
-            The map
           </button>
         </div>
       </header>
@@ -868,8 +871,45 @@ export default function App() {
         : <TransferView city={city} />}
 
       <footer>
-        Berlin data from VBB, Amsterdam from OVapi. Survival follows Liu et
-        al.&rsquo;s risk-of-missing-transfer definition: 1 − RoMT.
+        <div className="footcols">
+          <section>
+            <h2>Where the data comes from</h2>
+            <p>
+              Berlin from <a href="https://www.vbb.de/" target="_blank"
+                rel="noreferrer">VBB</a>&rsquo;s GTFS&#8209;Realtime feed, used
+              under CC&nbsp;BY&nbsp;4.0. Amsterdam from OVapi, relayed from the
+              Dutch <a href="https://ndovloket.nl/" target="_blank"
+                rel="noreferrer">NDOV&nbsp;Loket</a>. Both are polled
+              continuously; every row is one vehicle calling at one stop.
+            </p>
+          </section>
+          <section>
+            <h2>What the numbers mean</h2>
+            <p>
+              Measured from arrivals that actually happened, never from the
+              timetable. <b>Late</b> is more than five minutes behind schedule.
+              <b> Survival</b> is how often a connection was genuinely
+              catchable, counting a change as missed when the vehicle you were
+              meant to catch had already gone.
+            </p>
+          </section>
+          <section>
+            <h2>About</h2>
+            <p>
+              A master&rsquo;s thesis at Freie Universit&auml;t Berlin on
+              designing a single database for two cities&rsquo; real&#8209;time
+              transit feeds, and on what that costs in schema design, data
+              quality and query time.
+            </p>
+          </section>
+        </div>
+        <div className="footnote">
+          <p>
+            These are observations from one collector over a rolling window, not
+            official punctuality statistics. A stop the feed never mentions is
+            invisible here, which is not the same as a stop nothing called at.
+          </p>
+        </div>
       </footer>
     </div>
   );
