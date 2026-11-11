@@ -32,6 +32,17 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 - **Amsterdam (OVapi):** GTFS feed at `https://ovapi.nl/`. Different publisher and update pattern.
 - **Static GTFS (Berlin):** Downloaded from `http://vbb.de/vbbgtfs`, loaded into tables: agencies, routes, stops, trips, stop_times, calendar, calendar_dates.
 
+**The two feeds do not report at the same precision, and this limits every
+cross-city comparison.** Measured 2026-11-10 over 2026-10-25..11-07: 88.8% of
+Berlin's delays land on an exact whole minute because the VBB feed quantises to
+60 seconds, against 5.9% of Amsterdam's, which is effectively per-second. The
+consequence shows up downstream in anything taking a percentile: a reportable
+Berlin BTI leg has about 25 distinct travel times to work with, an Amsterdam leg
+about 107. Berlin also carries a feed-supplied delay on only 79-81% of arrivals
+against Amsterdam's 100%. None of this is a bug to fix — it is what the
+publishers emit — but a Berlin number and an Amsterdam number are not measured
+alike, and no comparison should be reported without saying so.
+
 ## Tech Stack
 - **Database:** PostgreSQL 17 + PostGIS + TimescaleDB (later)
 - **DB access:** user `postgres`, password `postgres`, database `transitdb`, localhost:5432
@@ -66,14 +77,32 @@ Core table is `stop_events` — one row per observed vehicle-stop interaction:
 Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calendar_dates`, `agencies`
 
 ## Three Reliability Metrics (to implement as materialized views)
-1. **Buffer Time Index (BTI):** P95 / median travel time per route. Computed via `PERCENTILE_CONT` window functions. BTI of 1.0 = perfectly reliable. Above 1.5 = problematic.
+1. **Buffer Time Index (BTI):** P95 / median travel time. BTI of 1.0 = perfectly
+   reliable, above 1.5 = not plannable. **Built** — `metrics/buffer_time.sql`
+   (`v_trip_spans` -> `v_od_buffer_time` -> `v_route_buffer_time`, plus
+   `mv_od_buffer_time`), on `prev_departure_time` added to `v_trip_segments` by
+   migration 010. Applied on the VM 2026-11-11; `mv_od_buffer_time` holds
+   134,779 legs in 42 MB and took 12m53s to build over 62.1M stop_events.
+   **Quote the VM numbers, not the local ones** — the local copy is a partial
+   sample and it reverses the between-city ordering. On the VM: median BTI
+   **1.150** in Berlin over 5,471 reportable legs and **1.181** in Amsterdam
+   over 1,590. Berlin's typical leg is the steadier of the two, but its tail is
+   worse — p90 1.410 against 1.327, and 6.0% of its legs are past the
+   unplannable 1.5 threshold against Amsterdam's 2.5%.
+
+   Four decisions worth not re-litigating, all argued in the file's header:
+   the unit of observation is an origin-destination leg and *not* a route;
+   trips are split at observation gaps; spans over 3x their scheduled time are
+   stale feed records rather than congestion and are flagged out (0.18% of
+   Berlin spans, 0.07% of Amsterdam's); and a leg needs 30 trips and 10
+   distinct travel times before its ratio is reportable.
 2. **Excess Wait Time (EWT):** Extra waiting caused by headway irregularity, derived from headway variance. For high-frequency lines only (headway ≤ 10 min).
 3. **Transfer Survival Rate (TSR):** Probability of making a specific transfer. Based on Liu et al.'s RoMT framework. Computed as a conditional join on two stop_events at the same station within a time window. TSR = 1 − RoMT.
 
 ## Evaluation Plan
 1. **Schema-on-write vs schema-on-read:** Implement both, benchmark same 5 queries, compare ingestion throughput and query latency.
 2. **Data quality scorecard:** Observation completeness, anomaly rate, API uptime — per city.
-3. **Query performance:** BTI/EWT/TSR queries under 4 conditions (no index, B-tree, composite index, materialized view) at 1/2/3 months of data.
+3. **Query performance:** BTI/EWT/TSR queries under 4 conditions (no index, B-tree, composite index, materialized view). The 1/2/3-month axis is dropped — see Key Constraints. First measured pair, BTI at leg level, same query and byte-identical answer either way: **772,737 ms** to evaluate `v_od_buffer_time` on demand against **7 ms** to read `mv_od_buffer_time`, on the VM over 62.1M rows. The two are deliberately the same definition (`mv_od_buffer_time` is `SELECT * FROM v_od_buffer_time`) so nothing but materialization differs.
 4. **User scenarios:** 5 real transfer scenarios tested against the Transfer Checker.
 
 ## Key Papers
@@ -110,7 +139,10 @@ Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calen
 - [x] Scraper running and collecting real-time data into stop_events
 - [ ] Explore collected data, verify static-to-realtime joins
 - [ ] Add Amsterdam (OVapi) scraper
-- [ ] Materialized views for BTI, EWT, TSR
+- [x] Materialized views for BTI (`mv_od_buffer_time`) and TSR
+- [ ] Materialized view for EWT — the input exists (`mv_route_stop_headways`,
+      with `is_high_frequency`); what is missing is observed-against-scheduled
+      headway per stop-hour
 - [ ] Data quality checks (ghost buses, anomalies)
 - [ ] React frontend
 - [ ] Evaluation benchmarks
@@ -120,6 +152,8 @@ Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calen
 - `load_gtfs.py` — loads static GTFS CSVs into PostgreSQL
 - `scraper_db.py` — real-time scraper, writes to stop_events
 - `scraper.py` — original print-only scraper for testing
+- `metrics/` — one file per metric, each a stack of views over `v_observations`
+- `migrations/` — numbered, applied in order; 010 is the latest
 
 ## Reference Papers (PDFs)
 Located in `references/` folder:
