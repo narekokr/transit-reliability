@@ -9,7 +9,7 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 **Duration:** 6 months
 
 ## Research Question
-"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs — in harmonising two publishers' dialects into one schema, in data quality, and in how the resulting metrics are stored and indexed — when using it to compare transit reliability across those cities?"
+"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs (in harmonising two publishers' dialects into one schema, in data quality, and in how the resulting metrics are stored and indexed) when using it to compare transit reliability across those cities?"
 
 **Reworded 2026-11-26.** It previously promised "trade-offs in schema design",
 which an examiner reads as the schema-on-write versus schema-on-read
