@@ -189,6 +189,7 @@ function JourneyRow({ j, selected, onSelect }) {
         ) : (
           <>
             <span className={`tone-${v.tone} pctsm`}>{j.survival}%</span>
+            <div className="muted small">{risk(j.survival)}</div>
             <div className="muted small">
               {j.survival_lo != null ? `at least ${j.survival_lo}%` : ""}
             </div>
@@ -506,6 +507,12 @@ function TransferView({ city }) {
                 <div>
                   <div className="verdict">{v.label}</div>
                   <div className="muted">
+                    {risk(overall.survival_pct)} &mdash; survival is how often
+                    the connection was catchable, so{" "}
+                    {(100 - overall.survival_pct).toFixed(1)}%
+                    of the time the vehicle you wanted had already gone
+                  </div>
+                  <div className="muted">
                     {overall.made} of {overall.evaluated} transfers made, across{" "}
                     {overall.service_days} service days
                   </div>
@@ -635,8 +642,30 @@ function HourlyDelay({ rows }) {
 
 const secs = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${Math.round(v)}s`);
 
+// Has the API declared this cross-city column off limits? The verdict is the
+// server's; this only reads it. Defaulting to "not blocked" when the field is
+// missing is deliberate -- an older deployment should render as it always did
+// rather than show a warning it cannot explain.
+const blocked = (cmp, col) => Boolean(cmp?.[col] && cmp[col].comparable === false);
+
+// Survival as a risk. Liu et al. define the metric this way round (RoMT), and
+// the user study found that the one participant who could explain a survival
+// figure did it by converting back to the risk. So print both and stop making
+// people do the subtraction.
+function risk(pct) {
+  if (pct == null) return null;
+  const miss = 100 - pct;
+  if (miss <= 0) return "never missed in this window";
+  const n = Math.max(2, Math.round(100 / miss));
+  return `about 1 journey in ${n} misses it`;
+}
+
 function NetworkView({ city }) {
   const [summary, setSummary] = useState(null);
+  // Which cross-city columns the API says may be compared. Kept in state
+  // rather than derived here: the rule is a property of the data and belongs
+  // where the data is, not in a component.
+  const [cmp, setCmp] = useState(null);
   const [rows, setRows] = useState([]);
   const [hist, setHist] = useState([]);
   const [detail, setDetail] = useState(null);
@@ -651,7 +680,8 @@ function NetworkView({ city }) {
     fetch(`${API}/api/network`)
       .then(async (r) => { const d = await r.json();
                            if (!r.ok) throw new Error(d.detail ?? "failed"); return d; })
-      .then(setSummary).catch((e) => setError(e.message));
+      .then((d) => { setSummary(d.cities ?? []); setCmp(d.comparability ?? null); })
+      .catch((e) => setError(e.message));
   }, []);
 
   useEffect(() => { setDetail(null); }, [city]);
@@ -696,8 +726,24 @@ function NetworkView({ city }) {
                 <dl className="facts stacked">
                   <div><dt>Observations</dt><dd>{(c.observations ?? 0).toLocaleString()}</dd></div>
                   <div><dt>Lines seen</dt><dd>{c.routes} <span className="muted small">over {c.service_days} days</span></dd></div>
-                  <div><dt>Median delay</dt><dd>{secs(c.median_delay_s)}</dd></div>
-                  <div><dt>95th percentile</dt><dd>{secs(c.p95_delay_s)}</dd></div>
+                  <div>
+                    <dt>Median delay{blocked(cmp, "median_delay_s") && <sup>&dagger;</sup>}</dt>
+                    <dd>{secs(c.median_delay_s)}</dd>
+                  </div>
+                  <div>
+                    <dt>95th percentile{blocked(cmp, "p95_delay_s") && <sup>&dagger;</sup>}</dt>
+                    <dd>{secs(c.p95_delay_s)}</dd>
+                  </div>
+                  <div>
+                    <dt>Delay stated to the nearest</dt>
+                    <dd>{c.delay_resolution_s == null
+                          ? "\u2014"
+                          : `${c.delay_resolution_s} s`}
+                      {c.pct_delay_on_minute != null && (
+                        <span className="muted small"> {c.pct_delay_on_minute}% on a whole minute</span>
+                      )}
+                    </dd>
+                  </div>
                   <div><dt>More than 5 min late</dt><dd>{c.pct_late_5min}%</dd></div>
                   <div><dt>More than 1 min early</dt><dd>{c.pct_early_1min}%</dd></div>
                   <div><dt>Joined to timetable</dt><dd>{c.pct_joined}%</dd></div>
@@ -707,12 +753,18 @@ function NetworkView({ city }) {
               </div>
             ))}
           </div>
+          {blocked(cmp, "median_delay_s") && (
+            <p className="note bad">
+              <b>&dagger; These two rows are not comparable between cities.</b>{" "}
+              {cmp.median_delay_s.reason}
+            </p>
+          )}
           <p className="note">
-            Two publishers, one schema, one query. The last two rows are not
-            about service at all: Berlin states a delay for most arrivals and
-            leaves the rest to be derived from the timetable, while Amsterdam
-            states one every time. A comparison that ignored that would be
-            comparing publishing practice and calling it punctuality.
+            Two publishers, one schema, one query. Two of the rows above are
+            not about service at all: Berlin states a delay for most arrivals
+            and leaves the rest to be derived from the timetable, while
+            Amsterdam states one every time. A comparison that ignored that
+            would be comparing publishing practice and calling it punctuality.
           </p>
         </section>
       )}
@@ -823,7 +875,10 @@ export default function App() {
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
     if (u.get("city")) setCity(u.get("city"));
-    if (["journey", "network", "map"].includes(u.get("mode"))) setMode(u.get("mode"));
+    // "transfer" belongs here: TransferView already honours ?station=&from=&to=,
+    // but without the tab itself being addressable that deep link could never
+    // be opened from a cold URL.
+    if (["journey", "network", "map", "transfer"].includes(u.get("mode"))) setMode(u.get("mode"));
   }, []);
 
   return (

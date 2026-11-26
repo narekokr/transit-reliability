@@ -499,6 +499,48 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
     }
 
 
+# Columns whose value depends on the resolution the publisher states delays
+# at. A median or a percentile taken over minute-rounded values is not the
+# same measurement as one taken over per-second values, so these may not be
+# compared between cities whose feeds disagree about resolution.
+#
+# Thresholded counts are deliberately absent. "More than five minutes late"
+# survives rounding: a delay of 5:30 lands on 5:00 or 6:00 and only an exact
+# 300 s boundary case changes side, which is an edge effect and not a bias.
+# That is why the map metric is a threshold count and not a median.
+RESOLUTION_SENSITIVE = ("median_delay_s", "p95_delay_s")
+
+
+def _comparability(rows):
+    """Which cross-city columns this data actually supports.
+
+    The user study found that nobody reading two medians side by side
+    inferred that they were measured at different resolutions, and the page
+    gave them no reason to. The fix is not a longer caption. It is that the
+    endpoint says so in the payload, so no client can render the comparison
+    unqualified without ignoring a field.
+    """
+    res = {r["city"]: r.get("delay_resolution_s") for r in rows}
+    known = {c: v for c, v in res.items() if v is not None}
+    if len(known) < 2 or len(set(known.values())) == 1:
+        return {col: {"comparable": True, "resolutions": res}
+                for col in RESOLUTION_SENSITIVE}
+
+    worst = max(known.values())
+    detail = ", ".join(f"{c} to the nearest {v} s" for c, v in sorted(known.items()))
+    return {col: {
+        "comparable": False,
+        "resolutions": res,
+        "coarsest_s": worst,
+        "reason": (f"These feeds do not state delay at the same resolution "
+                   f"({detail}). Rounding removes variation below its own step, "
+                   f"so a percentile over the coarser feed is pulled toward a "
+                   f"multiple of {worst} s. The difference between these two "
+                   f"numbers is at least partly a difference in publishing "
+                   f"practice, and this data cannot separate the two."),
+    } for col in RESOLUTION_SENSITIVE}
+
+
 @app.get("/api/network")
 def network():
     """Headline figures for every city, side by side.
@@ -507,6 +549,11 @@ def network():
     over the same columns, answered for two feeds that share nothing but the
     GTFS spec. Any column where the two cities differ for reasons of
     publishing rather than of service is a finding, not a bug.
+
+    Which is why the response is not a bare list. It carries, beside the
+    figures, the resolution each publisher states delays at and an explicit
+    verdict on which columns may be compared across cities. A caption can be
+    skipped; a field that says comparable=false has to be handled.
     """
     with db() as cur:
         cur.execute("SELECT to_regclass('public.network_summary') IS NOT NULL AS ok")
@@ -514,7 +561,8 @@ def network():
             raise HTTPException(503, "Network punctuality has not been precomputed on "
                                  "this database yet (metrics/network_rollup.sql).")
         cur.execute("SELECT * FROM network_summary ORDER BY city")
-        return cur.fetchall()
+        rows = cur.fetchall()
+    return {"cities": rows, "comparability": _comparability(rows)}
 
 
 # Sorting is user-supplied, so the column name cannot be. Whitelisted here and

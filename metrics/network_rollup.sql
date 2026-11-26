@@ -74,7 +74,38 @@ WITH obs AS (
            round(100.0 * count(*) FILTER (WHERE delay_seconds >   60)
                  / nullif(count(*), 0), 1)                       AS pct_late_1min,
            round(100.0 * count(*) FILTER (WHERE delay_seconds <  -60)
-                 / nullif(count(*), 0), 1)                       AS pct_early_1min
+                 / nullif(count(*), 0), 1)                       AS pct_early_1min,
+           -- How finely does this publisher actually state a delay?
+           --
+           -- The data quality finding of Sec. 4 turned into a column. It is
+           -- measured, never configured: a third city classifies itself the
+           -- day it is added, and if VBB starts emitting seconds this stops
+           -- saying 60 without anyone editing anything.
+           --
+           -- These ride inside the percentile aggregate rather than in a CTE
+           -- of their own. 'feed' is a subset of the <> 'unknown' this CTE
+           -- already filters to, so FILTER reaches it, and the counts cost
+           -- nothing beyond the scan being made anyway. Written as a separate
+           -- CTE it was a second pass over 37M rows for four integers.
+           --
+           -- Two restrictions are load-bearing:
+           --   delay_source = 'feed'  -- a derived delay is our own arithmetic
+           --                             and is per-second by construction, so
+           --                             counting it measures us, not VBB.
+           --   delay_seconds <> 0     -- zero is a multiple of 60 and is also
+           --                             the modal value, so it drags every
+           --                             city toward 60 and destroys the clean
+           --                             1/60 null.
+           -- _obs already drops cancelled trips, which matters here because
+           -- those rows echo the scheduled time back with delay exactly 0 and
+           -- would pile onto that same point.
+           count(*) FILTER (WHERE delay_source = 'feed' AND delay_seconds <> 0)
+                                                             AS n_stated,
+           count(*) FILTER (WHERE delay_source = 'feed' AND delay_seconds <> 0
+                              AND delay_seconds % 60 = 0)    AS n_on_minute,
+           count(*) FILTER (WHERE delay_source = 'feed')     AS n_stated_incl_zero,
+           count(*) FILTER (WHERE delay_source = 'feed'
+                              AND delay_seconds % 60 = 0)    AS n_on_minute_incl_zero
     FROM _obs WHERE delay_source <> 'unknown' GROUP BY 1
 ), polls AS (
     SELECT city, count(*) AS polls_24h,
@@ -89,6 +120,20 @@ SELECT c.city, c.full_name, :window_days AS window_days,
        o.pct_joined, o.pct_delay_from_feed,
        d.median_delay_s, d.p95_delay_s,
        d.pct_late_5min, d.pct_late_1min, d.pct_early_1min,
+       d.n_stated,
+       round(100.0 * d.n_on_minute / nullif(d.n_stated, 0), 1)
+                                                        AS pct_delay_on_minute,
+       round(100.0 * d.n_on_minute_incl_zero
+             / nullif(d.n_stated_incl_zero, 0), 1)      AS pct_delay_on_minute_incl_zero,
+       -- The implied resolution, in seconds. Chance alignment is 1/60; a
+       -- publisher emitting whole minutes lands near 100%. The threshold is
+       -- ten times chance, which no feed observed here comes anywhere near
+       -- from either side -- Berlin sits around 80%, Amsterdam around 1%.
+       -- NULL means not enough stated delays to judge, which is honest and
+       -- is not the same as "per second".
+       CASE WHEN coalesce(d.n_stated, 0) < 10000 THEN NULL
+            WHEN d.n_on_minute::numeric / d.n_stated >= 10.0 / 60 THEN 60
+            ELSE 1 END                                  AS delay_resolution_s,
        p.polls_24h, p.uptime_pct, p.last_poll,
        now() AS computed_at
 FROM cities c
