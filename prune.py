@@ -4,7 +4,17 @@ Keep the database to what the analysis actually needs.
     python prune.py --dry-run     # report only (default is to report)
     python prune.py --apply       # actually delete
 
-Two things grow without limit, and neither carries any signal:
+Three things grow without limit:
+
+0. stop_events outside the 30-day retention window. The window is a stated
+   decision, not an oversight, but until 2026-11-17 nothing enforced it and the
+   table had reached 70M rows with 43% of them outside the window. Note that
+   deleting rows does NOT return index space to the operating system — only a
+   REINDEX does — so this bounds the heap and stops future growth rather than
+   recovering what bloat has already cost. Measure index size before blaming
+   row volume for a full disk.
+
+Two more carry no signal at all:
 
 1. Predictions that never resolved. The feed publishes each trip's remaining
    schedule, so most rows arrive as forecasts. A row becomes an observation
@@ -41,6 +51,10 @@ GRACE_DAYS = 3
 # it, so a late-arriving observation can still join.
 STATIC_KEEP_DAYS = 30
 
+# The retention window for observations themselves. This is the number the
+# thesis commits to; nothing is archived.
+RETENTION_DAYS = 30
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -48,6 +62,8 @@ def main():
                     help="perform the deletes (default is a dry run)")
     ap.add_argument("--dry-run", action="store_true",
                     help="explicit no-op; the default when --apply is absent")
+    ap.add_argument("--vacuum", action="store_true",
+                    help="VACUUM ANALYZE stop_events after the retention delete")
     ap.add_argument("--db", default=DB_URL)
     args = ap.parse_args()
 
@@ -57,6 +73,39 @@ def main():
     conn = psycopg2.connect(args.db)
     conn.autocommit = True
     cur = conn.cursor()
+
+    # --- 0. observations outside the retention window --------------------
+    # start_date is TEXT holding YYYYMMDD, which sorts lexicographically, so a
+    # string comparison is both correct and index-friendly. Comparing it to a
+    # date would raise "operator does not exist: text < date".
+    retention_cutoff = (date.today() - timedelta(days=RETENTION_DAYS)).strftime("%Y%m%d")
+    cur.execute("SELECT COUNT(*) FROM stop_events WHERE start_date < %s",
+                (retention_cutoff,))
+    stale = cur.fetchone()[0]
+    print(f"observations older than {retention_cutoff}: {stale:,}")
+    if args.apply and stale:
+        # One city-day per statement. A single DELETE of tens of millions of
+        # rows holds one transaction open for its whole duration, writes that
+        # much WAL before anything can be reclaimed, and keeps autovacuum from
+        # freeing a single page until it commits. Per city-day also matches the
+        # leading columns of uq_stop_events_dedup (city, start_date, ...), so
+        # each statement uses the index instead of scanning the table.
+        cur.execute(
+            "SELECT DISTINCT city, start_date FROM stop_events "
+            "WHERE start_date < %s ORDER BY 2, 1", (retention_cutoff,))
+        removed = 0
+        for city, day in cur.fetchall():
+            cur.execute("DELETE FROM stop_events WHERE city = %s AND start_date = %s",
+                        (city, day))
+            removed += cur.rowcount
+            print(f"  {day} {city}: deleted {cur.rowcount:,}")
+        print(f"  {removed:,} rows removed in total")
+        if args.vacuum:
+            # Returns the pages to the table's free space map so the heap stops
+            # growing. It does NOT shrink the file, and it does NOT shrink the
+            # indexes; that needs REINDEX.
+            print("  vacuuming stop_events (this takes a while)...")
+            cur.execute("VACUUM (ANALYZE) stop_events")
 
     # --- 1. unresolved predictions --------------------------------------
     where_dead = """
