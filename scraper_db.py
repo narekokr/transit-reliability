@@ -35,7 +35,18 @@ CITIES = {
         # at ingest or stop_events fills with trips that can never join to any
         # static row.
         "feed_url": "https://gtfs.ovapi.nl/nl/tripUpdates.pb",
-        "poll_interval": 30,
+        # 150 s, not 30. OVapi began returning HTTP 429 on 22 November 2026 and
+        # from the 23rd rejected almost exactly two polls in three: 1,401 of
+        # 2,101 a day, with the 700 that got through spaced ~123 s apart. That
+        # is a publisher limit of roughly one request every two minutes, and it
+        # appeared without any change on this side -- the daily poll count had
+        # fallen, not risen. Polling at 150 s therefore collects the same data
+        # the feed was already willing to give while making ~1,400 fewer
+        # rejected requests a day against someone else's free service. The cost
+        # is recorded honestly: a longer interval means fewer chances to catch
+        # a stop after its vehicle has passed, so Amsterdam observation
+        # completeness is lower from 22 November onward than before it.
+        "poll_interval": 150,
         "filter_to_loaded_routes": True,
     },
 }
@@ -51,6 +62,10 @@ HORIZON_MINUTES = 60
 # republishes reassign identifiers, so a set cached for the process lifetime
 # would slowly stop matching.
 ROUTE_REFRESH_POLLS = 120
+
+# The adaptive poll interval never grows past this, so a publisher that returns
+# 429 indefinitely degrades the feed rather than silently switching it off.
+MAX_POLL_INTERVAL = 600
 
 INSERT_SQL = """
     INSERT INTO stop_events
@@ -254,6 +269,7 @@ def main():
                   "dropped. Run load_gtfs.py first.", flush=True)
 
     consecutive_errors = 0
+    consecutive_ok = 0
     polls = 0
     while True:
         started_at = datetime.now(timezone.utc)
@@ -282,6 +298,14 @@ def main():
                   f"written={written:,} | late>1min={late:,} | "
                   f"no_delay={no_delay:,} | {t3 - t0:.1f}s ✓", flush=True)
             consecutive_errors = 0
+            consecutive_ok += 1
+
+            # Come back down slowly once the feed is accepting polls again, so
+            # that one 429 does not slow the scraper permanently. One step per
+            # 100 clean polls, never below the configured base.
+            if consecutive_ok % 100 == 0 and interval > cfg["poll_interval"]:
+                interval = max(cfg["poll_interval"], int(interval * 0.8))
+                print(f"[RECOVERED] interval back to {interval}s", flush=True)
 
             polls += 1
             if route_filter is not None and polls % ROUTE_REFRESH_POLLS == 0:
@@ -289,12 +313,35 @@ def main():
 
         except requests.exceptions.RequestException as e:
             consecutive_errors += 1
-            backoff = min(interval * consecutive_errors, 300)
-            status = getattr(getattr(e, "response", None), "status_code", None)
+            consecutive_ok = 0
+            resp = getattr(e, "response", None)
+            status = getattr(resp, "status_code", None)
+
+            if status == 429:
+                # Rate limiting is not a transient failure, and retrying sooner
+                # is the wrong response to it: the publisher is saying the
+                # interval itself is too short. A short backoff that resets on
+                # the next success is what pinned this scraper at exactly one
+                # accepted poll in three for four days. Raise the interval
+                # instead, honour Retry-After where the server sends one, and
+                # let it settle at a rate the feed accepts.
+                retry_after = None
+                try:
+                    retry_after = int((resp.headers or {}).get("Retry-After", ""))
+                except (TypeError, ValueError, AttributeError):
+                    pass
+                interval = min(max(interval * 2, retry_after or 0),
+                               MAX_POLL_INTERVAL)
+                backoff = retry_after or interval
+                print(f"[RATE LIMITED] interval now {interval}s "
+                      f"\u2014 next poll in {backoff}s", flush=True)
+            else:
+                backoff = min(interval * consecutive_errors, 300)
+                print(f"[NET ERROR] {e} \u2014 retrying in {backoff}s", flush=True)
+
             log_run(conn, city, started_at=started_at,
                     finished_at=datetime.now(timezone.utc),
                     http_status=status, ok=False, error=str(e)[:500])
-            print(f"[NET ERROR] {e} — retrying in {backoff}s", flush=True)
             time.sleep(backoff)
             continue
 
