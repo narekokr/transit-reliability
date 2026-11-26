@@ -9,7 +9,15 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 **Duration:** 6 months
 
 ## Research Question
-"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs in schema design, data quality, and query performance when using it to compare transit reliability across those cities?"
+"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs — in harmonising two publishers' dialects into one schema, in data quality, and in how the resulting metrics are stored and indexed — when using it to compare transit reliability across those cities?"
+
+**Reworded 2026-11-26.** It previously promised "trade-offs in schema design",
+which an examiner reads as the schema-on-write versus schema-on-read
+comparison. That arm was never built: there is no `jsonb` anywhere and no
+second ingestion path, and an honest comparison needs the second *live* path
+to measure ingestion throughput, not just a second table filled from rows this
+pipeline already parsed. It is scoped out and recorded as a limitation in §5.5
+and §8. Do not re-add the promise without building the arm.
 
 ## Key Constraints
 - **NO machine learning.** All analysis uses SQL and frequentist statistics. Every number traces to a query.
@@ -17,7 +25,7 @@ A master's thesis project building a unified PostgreSQL database that ingests re
   - **Configuration A** (e2-small, 2 shared vCPU, 1,960 MB, 96 GB disk) is what every query timing in the midterm report was measured on. Reproduce it with `deploy/postgres-2gb.conf`.
   - **Configuration B** (e2-standard-2, 2 dedicated vCPU, 8 GB, 150 GB disk) has been in force since 2026-10-17. `deploy/postgres-8gb.conf`. Exactly one of the two is installed as `conf.d/10-pg.conf`.
   - Settings applied with `ALTER SYSTEM` land in `postgresql.auto.conf`, which postgres includes *after* `conf.d` and which therefore silently outranks both files. Keep it empty; `provision.sh` does.
-- **Retention is meant to be 30 days**, and nothing is archived. This is a decision, not an oversight: the evaluation does not include a 1/2/3-month data-volume axis, whatever the exposé proposed. But note that no mechanism currently enforces it — `prune.py` only clears unresolved predictions and expired static trips, never old `stop_events` — so the window is still unbounded in practice and the disk is the real limit.
+- **Retention is meant to be 30 days**, and nothing is archived. This is a decision, not an oversight: the evaluation does not include a 1/2/3-month data-volume axis, whatever the exposé proposed. Enforcement, as of 2026-11-26, is *written but not deployed*: `prune.py` gained the retention delete (one city-day per statement, so it uses `uq_stop_events_dedup` and does not hold one giant transaction), and a nightly cron at 03:40 already runs the script — but the copy on the VM predates that clause, so the window stood at **40 days** (18 Oct – 26 Nov). Deploying `prune.py` closes it. Two cautions when you do: the first run deletes ~10 days at once, and `network_rollup.sql` is scheduled at *the same minute*, where it scans the table prune is deleting from. Stagger one.
   Measured on 2026-11-02, though, row volume was never the thing filling the
   disk: `stop_events` was 90 GB of which only 9.6 GB was heap. Because the
   scraper upserts and `recorded_at` is indexed, 96.7% of 3.57 billion updates
@@ -100,10 +108,19 @@ Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calen
 3. **Transfer Survival Rate (TSR):** Probability of making a specific transfer. Based on Liu et al.'s RoMT framework. Computed as a conditional join on two stop_events at the same station within a time window. TSR = 1 − RoMT.
 
 ## Evaluation Plan
-1. **Schema-on-write vs schema-on-read:** Implement both, benchmark same 5 queries, compare ingestion throughput and query latency.
+1. ~~**Schema-on-write vs schema-on-read**~~ — **scoped out**, see Research
+   Question above. The axis is gone from §7; §5.5 argues the choice from the
+   publishers' behaviour instead of measuring it.
 2. **Data quality scorecard:** Observation completeness, anomaly rate, API uptime — per city.
 3. **Query performance:** BTI/EWT/TSR queries under 4 conditions (no index, B-tree, composite index, materialized view). The 1/2/3-month axis is dropped — see Key Constraints. First measured pair, BTI at leg level, same query and byte-identical answer either way: **772,737 ms** to evaluate `v_od_buffer_time` on demand against **7 ms** to read `mv_od_buffer_time`, on the VM over 62.1M rows. The two are deliberately the same definition (`mv_od_buffer_time` is `SELECT * FROM v_od_buffer_time`) so nothing but materialization differs.
-4. **User scenarios:** 5 real transfer scenarios tested against the Transfer Checker.
+4. **Usability and interpretability:** what was actually run is a
+   seven-participant unmoderated study on the deployed app, 11-22 Nov 2026 —
+   two checkable look-up tasks, a self-chosen stop, a journey-planning task,
+   three comprehension questions and a five-item agreement grid. Four of six
+   read a stored punctuality figure off the map correctly; none of the seven
+   could say why a median delay of 0 s does not mean a city runs punctually.
+   That finding is what the resolution flag in `metrics/network_rollup.sql`
+   and `/api/network` exists to answer. Not "5 transfer scenarios".
 
 ## Key Papers
 
