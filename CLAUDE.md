@@ -113,14 +113,21 @@ Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calen
    publishers' behaviour instead of measuring it.
 2. **Data quality scorecard:** Observation completeness, anomaly rate, API uptime — per city.
 3. **Query performance:** BTI/EWT/TSR queries under 4 conditions (no index, B-tree, composite index, materialized view). The 1/2/3-month axis is dropped — see Key Constraints. First measured pair, BTI at leg level, same query and byte-identical answer either way: **772,737 ms** to evaluate `v_od_buffer_time` on demand against **7 ms** to read `mv_od_buffer_time`, on the VM over 62.1M rows. The two are deliberately the same definition (`mv_od_buffer_time` is `SELECT * FROM v_od_buffer_time`) so nothing but materialization differs.
-4. **Usability and interpretability:** what was actually run is a
-   seven-participant unmoderated study on the deployed app, 11-22 Nov 2026 —
+4. **Usability and interpretability:** what was actually run is an
+   eleven-participant unmoderated study on the deployed app, 11-26 Nov 2026 —
    two checkable look-up tasks, a self-chosen stop, a journey-planning task,
-   three comprehension questions and a five-item agreement grid. Four of six
-   read a stored punctuality figure off the map correctly; none of the seven
-   could say why a median delay of 0 s does not mean a city runs punctually.
-   That finding is what the resolution flag in `metrics/network_rollup.sql`
-   and `/api/network` exists to answer. Not "5 transfer scenarios".
+   three comprehension questions and a five-item agreement grid. Eight of ten
+   read a stored punctuality figure off the map correctly (the four sessions
+   of 26 Nov to within 0.1 pp); eight of ten declined or hedged the
+   median-against-median comparison but only three could say why, and all
+   three were unaided, because the resolution flag is **not live**: the client
+   and `/api/network` ship it, but `network_summary` on the VM was never
+   rebuilt from the current `metrics/network_rollup.sql`, so the column is
+   null, the row renders a dash and the refusal never fires. Rebuilding it is
+   what would make §5.6's claim true of the running system. The risk statement
+   beside the survival figure *did* go live, at 00:24 on 26 Nov (client-side
+   only), and readings of that figure went 1-in-6 before to 3-in-4 after.
+   Not "5 transfer scenarios".
 
 ## Key Papers
 
