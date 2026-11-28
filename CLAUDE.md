@@ -11,13 +11,16 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 ## Research Question
 "How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs (in harmonising two publishers' dialects into one schema, in data quality, and in how the resulting metrics are stored and served) when using it to compare transit reliability across those cities?"
 
-**Reworded 2026-11-26.** It previously promised "trade-offs in schema design",
-which an examiner reads as the schema-on-write versus schema-on-read
-comparison. That arm was never built: there is no `jsonb` anywhere and no
-second ingestion path, and an honest comparison needs the second *live* path
-to measure ingestion throughput, not just a second table filled from rows this
-pipeline already parsed. It is scoped out and recorded as a limitation in §5.5
-and §8. Do not re-add the promise without building the arm.
+**Reworded 2026-11-26, narrowed again 2026-11-28.** It previously promised
+"trade-offs in schema design", which an examiner reads as the schema-on-write
+versus schema-on-read comparison. That arm was never built: there is no
+`jsonb` anywhere and no second ingestion path, and an honest comparison needs
+the second *live* path to measure ingestion throughput, not just a second
+table filled from rows this pipeline already parsed. On 2026-11-28 the whole
+comparison was removed from the thesis rather than carried as a limitation,
+so §2, §3, §5.5, §7 and §8 no longer mention it. Do not write it back in
+without building the arm. "and indexed" in the question became "and served"
+at the same time, when the index result was cut.
 
 ## Key Constraints
 - **NO machine learning.** All analysis uses SQL and frequentist statistics. Every number traces to a query.
@@ -108,9 +111,10 @@ Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calen
 3. **Transfer Survival Rate (TSR):** Probability of making a specific transfer. Based on Liu et al.'s RoMT framework. Computed as a conditional join on two stop_events at the same station within a time window. TSR = 1 − RoMT.
 
 ## Evaluation Plan
-1. ~~**Schema-on-write vs schema-on-read**~~ — **scoped out**, see Research
-   Question above. The axis is gone from §7; §5.5 argues the choice from the
-   publishers' behaviour instead of measuring it.
+1. ~~**Schema-on-write vs schema-on-read**~~ — **dropped entirely**, see
+   Research Question above. It is not measured and no longer discussed; §5.5
+   now just argues that validating at the ingest boundary is what makes the
+   anomaly rates countable.
 2. **Data quality scorecard:** Observation completeness, anomaly rate, API uptime — per city.
 3. **Query performance:** matched materialisation pairs — the same metric definition evaluated on demand and read from a materialised view declared over it, so nothing but materialisation differs. The four-index-condition sweep and the 1/2/3-month axis are both dropped; the index / write-amplification result was cut from the thesis entirely on 2026-11-28 on the author's decision (abstract, §1, §2 HOT background, §5, §6, §7.4 and §8), so do not write it back into the thesis. The operational note about index bloat under Key Constraints stays — it is still true of the running database, it is just no longer a thesis result. First measured pair, BTI at leg level, same query and byte-identical answer either way: **772,737 ms** to evaluate `v_od_buffer_time` on demand against **7 ms** to read `mv_od_buffer_time`, on the VM over 62.1M rows. The two are deliberately the same definition (`mv_od_buffer_time` is `SELECT * FROM v_od_buffer_time`) so nothing but materialization differs.
 4. **Usability and interpretability:** what was actually run is an
