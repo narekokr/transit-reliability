@@ -9,7 +9,7 @@ A master's thesis project building a unified PostgreSQL database that ingests re
 **Duration:** 6 months
 
 ## Research Question
-"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs (in harmonising two publishers' dialects into one schema, in data quality, and in how the resulting metrics are stored and indexed) when using it to compare transit reliability across those cities?"
+"How do you design a single database that collects real-time public transport data from two different cities and APIs, and what are the practical trade-offs (in harmonising two publishers' dialects into one schema, in data quality, and in how the resulting metrics are stored and served) when using it to compare transit reliability across those cities?"
 
 **Reworded 2026-11-26.** It previously promised "trade-offs in schema design",
 which an examiner reads as the schema-on-write versus schema-on-read
@@ -112,7 +112,7 @@ Static GTFS tables: `stops`, `routes`, `trips`, `stop_times`, `calendar`, `calen
    Question above. The axis is gone from §7; §5.5 argues the choice from the
    publishers' behaviour instead of measuring it.
 2. **Data quality scorecard:** Observation completeness, anomaly rate, API uptime — per city.
-3. **Query performance:** BTI/EWT/TSR queries under 4 conditions (no index, B-tree, composite index, materialized view). The 1/2/3-month axis is dropped — see Key Constraints. First measured pair, BTI at leg level, same query and byte-identical answer either way: **772,737 ms** to evaluate `v_od_buffer_time` on demand against **7 ms** to read `mv_od_buffer_time`, on the VM over 62.1M rows. The two are deliberately the same definition (`mv_od_buffer_time` is `SELECT * FROM v_od_buffer_time`) so nothing but materialization differs.
+3. **Query performance:** matched materialisation pairs — the same metric definition evaluated on demand and read from a materialised view declared over it, so nothing but materialisation differs. The four-index-condition sweep and the 1/2/3-month axis are both dropped; the index / write-amplification result was cut from the thesis entirely on 2026-11-28 on the author's decision (abstract, §1, §2 HOT background, §5, §6, §7.4 and §8), so do not write it back into the thesis. The operational note about index bloat under Key Constraints stays — it is still true of the running database, it is just no longer a thesis result. First measured pair, BTI at leg level, same query and byte-identical answer either way: **772,737 ms** to evaluate `v_od_buffer_time` on demand against **7 ms** to read `mv_od_buffer_time`, on the VM over 62.1M rows. The two are deliberately the same definition (`mv_od_buffer_time` is `SELECT * FROM v_od_buffer_time`) so nothing but materialization differs.
 4. **Usability and interpretability:** what was actually run is an
    eleven-participant unmoderated study on the deployed app, 11-26 Nov 2026 —
    two checkable look-up tasks, a self-chosen stop, a journey-planning task,
