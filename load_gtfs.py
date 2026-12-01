@@ -4,14 +4,9 @@ Load a static GTFS feed into PostgreSQL, tagged with a city.
     python load_gtfs.py --city berlin    --zip vbb_gtfs.zip
     python load_gtfs.py --city amsterdam --zip gtfs_nl.zip --agency GVB
 
-Reads straight out of the zip. The Dutch feed's stop_times.txt is 1.18 GB
-uncompressed and covers the whole country, so nothing is extracted to disk and
-the big file is streamed once, filtered as it goes.
-
---agency restricts the load to one operator. Without it the whole feed loads.
-
-Handles both GTFS calendar dialects: calendar.txt weekday flags (Berlin) and
-calendar_dates.txt explicit dates (the Dutch feed ships no calendar.txt).
+Reads from the zip without extracting; stop_times.txt is streamed once.
+--agency restricts the load to one operator. Both calendar dialects are
+handled: calendar.txt (Berlin) and calendar_dates.txt (the Dutch feed).
 """
 
 import argparse
@@ -36,10 +31,8 @@ def reader(zf, name):
 
 
 def copy_buffer(conn, table, columns, buf, count):
-    """Bulk-load a prepared CSV buffer via COPY.
-
-    Staged through a temp table because COPY has no conflict handling and these
-    feeds routinely contain rows that collide on the primary key.
+    """Bulk-load a CSV buffer via COPY, staged through a temp table so that
+    primary-key collisions are skipped.
     """
     if not count:
         print(f"  OK {table}: 0 rows")
@@ -136,10 +129,8 @@ def main():
     print(f"  trips kept: {len(keep_trips):,}  services: {len(keep_services):,}",
           flush=True)
 
-    # ---- stop_times: stream the big member exactly once ------------------
-    # Buffered to a temp file while stop_ids are collected, because stops have
-    # to exist before stop_times can satisfy its foreign key, and re-reading a
-    # 1.18 GB member to learn the same thing twice would be wasteful.
+    # ---- stop_times: streamed once, buffered to a temp file -------------
+    # Stops must exist before stop_times can satisfy its foreign key.
     st_buf = tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="")
     stw = csv.writer(st_buf)
     keep_stops, n_st, scanned = set(), 0, 0
@@ -160,8 +151,7 @@ def main():
           f"distinct stops: {len(keep_stops):,}", flush=True)
 
     # ---- stops ----------------------------------------------------------
-    # Parent stations are pulled in even when no trip calls at them directly,
-    # so station grouping survives the agency filter.
+    # Parent stations are included even when no trip calls at them.
     parents = set()
     stop_rows = []
     all_stops = list(reader(zf, "stops.txt"))

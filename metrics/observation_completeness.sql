@@ -1,32 +1,19 @@
 -- Observation completeness: of the departures the timetable promised on one
--- service date, how many did we actually see a vehicle for?
+-- service date, how many had a vehicle observed.
 --
 --     psql -v ON_ERROR_STOP=1 -f metrics/observation_completeness.sql
 --
--- This is the denominator of every "share of arrivals late" in the thesis, so
--- it is worth being exact about. Two things are easy to get wrong.
+-- 1. Both sides are deduplicated on (route_id, stop_id, departure_time),
+--    because the static schedule holds one copy per feed republication.
+-- 2. "Active on a date" needs the calendar's validity range, which
+--    v_service_weekdays discards, so it is not used here.
 --
--- 1. BOTH SIDES MUST BE DEDUPLICATED ON THE SAME KEY. The static schedule
---    accumulates one copy per feed republication -- 7.84 for Berlin -- so a
---    denominator counting stop_times rows counts the same physical departure
---    seven or eight times. The key is (route_id, stop_id, departure_time).
---
--- 2. "ACTIVE ON A DATE" IS NOT "RUNS ON THAT WEEKDAY". Do not reach for
---    v_service_weekdays here. It normalises the two calendar dialects for the
---    headway views and deliberately discards calendar.txt's validity range;
---    since each republication also mints fresh service_ids, every superseded
---    timetable whose weekday flag matches gets swept in. Using it gave Berlin
---    35.5% / Amsterdam 20.5%, against the correct 38.9% / 27.3% -- 322,000
---    phantom Berlin departures.
---
--- Measured 2026-11-26 for service date 2026-11-12 (a Thursday):
+-- Measured 2026-11-26 for service date 2026-11-12:
 --     berlin     1,317,175 of 3,388,047 = 38.9%
 --     amsterdam    138,745 of   507,595 = 27.3%
 --
--- The result is end-to-end and cannot say where the shortfall went: the static
--- schedule describes more service than either realtime feed reports on, so an
--- absent departure may never have been published at all. It bounds what the
--- thesis can see; it is not a scraper error rate.
+-- The figure is end-to-end: an absent departure may never have been published
+-- by the realtime feed at all.
 
 SET statement_timeout = '12min';
 WITH d AS (SELECT DATE '2026-11-12' AS day),

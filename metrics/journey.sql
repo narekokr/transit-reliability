@@ -1,31 +1,11 @@
--- REFERENCE IMPLEMENTATION -- not the scheduled job.
---
--- This recomputes transfer survival over the whole window from scratch. It is
--- kept because it is the baseline the incremental path is measured against,
--- and because it is the only version that can rebuild the table from nothing.
---
--- Do not put it in cron. On the VM it ran for 4h13m, against 1m54s for the
--- same 21 days through metrics/transfer_counts.sql plus 3.6s to roll up.
---
--- That 4h13m predates the single-pass fix below, so it was partly measuring a
--- bad plan rather than the cost of a full rebuild, and it is due re-timing. A
--- baseline running a worse plan than the thing it is compared against flatters
--- the comparison. The structural claim survives whatever the new number is:
--- this reads every observation in the window every time, so its cost grows
--- with the window, while the incremental path reads one day and does not.
---
--- The nightly chain is:
+-- Full rebuild of transfer_survival over the whole window. Reference
+-- implementation, not the scheduled job: it took 4h13m on the VM. The nightly
+-- path is
 --     metrics/transfer_pairs.sql    (weekly, timetable-derived)
 --     metrics/transfer_counts.sql   (the days not yet stored)
 --     metrics/transfer_rollup.sql   (aggregate into transfer_survival)
 
--- Measurement window. The API reports `window_days` alongside every
--- figure, so the precompute has to cover the same span or the response
--- describes one thing and the number means another. It also bounds the
--- build: without it this reads every observation ever collected and gets
--- permanently slower as the database grows.
--- Overridable, because "its cost grows with the window" is a claim this
--- script is the only thing able to measure:
+-- Measurement window; must match the window_days the API reports.
 --     psql -v window_days=7 -f metrics/journey.sql
 \if :{?window_days}
 \else
@@ -34,40 +14,14 @@
 
 \i metrics/wilson.sql
 
--- ---------------------------------------------------------------------------
--- 1. Route patterns: the ordered stop list a route actually serves.
---
--- A route has many trips with slightly different stop lists (short workings,
--- night variants). For deciding "can I ride route R from X to Y", the longest
--- trip in each direction is a good enough representative and keeps the graph
--- small: one row per route, direction and stop instead of one per trip.
--- ---------------------------------------------------------------------------
--- ---------------------------------------------------------------------------
--- 2. Measured survival per transfer candidate.
---
--- Liu et al.: a transfer is missed when the vehicle the timetable intended you
--- to catch has already departed by the time you could be at the receiving
--- stop. Precomputed for every pair worth measuring, so a journey can multiply
--- several together instantly instead of spending ~26s per transfer.
---
--- Two filters do the heavy lifting, and without them this does not finish.
--- There are 251k geometric candidates; joined to observations that is 10.5M
--- rows each needing two lookups. Keeping only pairs where both legs have at
--- least 20 sightings, and one entry per line pair per station rather than per
--- platform combination, leaves 22.9k pairs: an 11x cut with no loss of
--- meaning, since a pair seen three times yields a percentage that says nothing
--- and a passenger picks the shortest walk anyway.
--- ---------------------------------------------------------------------------
+-- Survival per transfer candidate (Liu and Miller): a transfer is missed when
+-- the intended vehicle has departed before the passenger can reach the
+-- receiving stop. Only pairs where both legs have at least 20 sightings are
+-- kept, one per line pair per station.
 DROP MATERIALIZED VIEW IF EXISTS mv_transfer_survival;  -- from earlier attempts
 
--- How often each line was seen at each stop, which is all the threshold below
--- needs. Counted off stop_events rather than through v_observations: the view
--- joins every event to its schedule row, and counting sightings does not need
--- the schedule at all. The predicates here are the view's, inlined.
---
--- This is the population metrics/transfer_pairs.sql counts, so the pair set
--- derived here is the pair set the nightly job uses. A baseline that measures
--- a different set of pairs is not a baseline.
+-- Sightings per line and stop, counted off stop_events directly with
+-- v_observations' predicates inlined. Same population as transfer_pairs.sql.
 DROP TABLE IF EXISTS _leg_counts;
 CREATE UNLOGGED TABLE _leg_counts AS
 SELECT city, route_id, stop_id, count(*) AS n
@@ -96,19 +50,10 @@ JOIN routes rg ON rg.city = tc.city AND rg.route_id = tc.generating_route_id
 JOIN routes rr ON rr.city = tc.city AND rr.route_id = tc.receiving_route_id
 ORDER BY tc.city, rg.route_short_name, rr.route_short_name, s.stop_name, tc.walk_m;
 CREATE INDEX ON _pairs (city, generating_route_id, generating_stop_id);
--- Both sides. The receiving columns drive the lookup that builds _rec_legs,
--- and with only the generating index that probe had nothing to use.
 CREATE INDEX ON _pairs (city, receiving_route_id, receiving_stop_id);
 ANALYZE _pairs;
 
--- Staged into indexed tables: written as CTEs the next-departure lookup is a
--- scan of the whole receiving set per arrival, because an intermediate result
--- cannot carry an index.
---
--- These two hold the distinct (route, stop) pairs each side of a transfer
--- involves -- about 20k of them. They are what the leg tables are cut down to,
--- but NOT what the scan is driven from; see _ev below for why that distinction
--- is the difference between minutes and hours.
+-- Staged into indexed tables so the next-departure lookup can use an index.
 DROP TABLE IF EXISTS _rec_stops;
 CREATE UNLOGGED TABLE _rec_stops AS
 SELECT DISTINCT city, receiving_route_id AS route_id, receiving_stop_id AS stop_id
@@ -123,27 +68,10 @@ FROM _pairs;
 CREATE UNIQUE INDEX ON _gen_stops (city, route_id, stop_id);
 ANALYZE _gen_stops;
 
--- One pass over the window with the schedule attached once. Both leg tables
--- are cut from this.
---
--- It has to be its own statement. With _rec_stops present in the same query
--- the planner drives from it through idx_stop_events_route_stop (city,
--- route_id, stop_id): ~28k index probes, each of which looks cheap and each of
--- which walks that stop's whole stored history, because that index carries no
--- time column and the window predicate can only be applied to the rows it
--- returns. Then _gen_legs does the same work over again. Reordering the joins
--- does not change the plan; removing the thing it wants to drive from does.
--- With nothing but the window predicate available, the scan is sequential, and
--- stop_times -- the larger of the two tables -- is probed once per event
--- instead of twice.
---
--- Same mistake and same fix as _ev in metrics/transfer_counts.sql, where it
--- cost 3.0m random buffer reads to build three days.
---
--- The predicates are v_observations inlined: schedule_relationship = 0 from
--- the view, is_observed as arrival_time <= recorded_at, and delay_source
--- <> 'unknown', which the stop_times match already guarantees once
--- arrival_time is present.
+-- One sequential pass over the window with the schedule attached once; both
+-- leg tables are cut from it. Kept as its own statement so the planner does
+-- not drive from _rec_stops through idx_stop_events_route_stop, which has no
+-- time column. Predicates are v_observations', inlined.
 DROP TABLE IF EXISTS _ev;
 CREATE UNLOGGED TABLE _ev AS
 WITH window_events AS MATERIALIZED (
@@ -155,10 +83,7 @@ WITH window_events AS MATERIALIZED (
       AND se.arrival_time IS NOT NULL
       AND se.arrival_time <= se.recorded_at
       AND se.recorded_at > now() - make_interval(days => :window_days)
-      -- VBB signals cancellation at TRIP level only: the stop rows stay
-      -- SCHEDULED while the trip carries CANCELED. Without this the vehicle
-      -- counts as having run. v_observations filters it; inlining the view's
-      -- predicates by hand is what lost it.
+      -- VBB signals cancellation at trip level only.
       AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6])
 )
 SELECT e.city, e.route_id, e.stop_id, e.start_date,
@@ -174,10 +99,8 @@ JOIN stop_times st ON st.city = e.city AND st.trip_id = e.trip_id
 CREATE INDEX ON _ev (city, route_id, stop_id);
 ANALYZE _ev;
 
--- Receiving side: scheduled and actual departures. sched_dep is deliberately
--- NOT required to be non-null -- a stop with no scheduled departure can never
--- be chosen as the intended vehicle, but it can still be the one actually
--- caught, so dropping it would change the result.
+-- Receiving side. sched_dep may be null: such a stop can still be the vehicle
+-- actually caught.
 DROP TABLE IF EXISTS _rec_legs;
 CREATE UNLOGGED TABLE _rec_legs AS
 SELECT e.city, e.route_id, e.stop_id, e.start_date, e.sched_dep,
@@ -202,10 +125,7 @@ WHERE e.sched_arr IS NOT NULL;
 CREATE INDEX ON _gen_legs (city, route_id, stop_id);
 ANALYZE _gen_legs;
 
--- A plain table, not a materialized view. A matview records a permanent
--- dependency on everything it selects from, so the staging tables could never
--- be dropped afterwards and the script halted on its own cleanup every run.
--- A table built by CREATE TABLE AS carries no such dependency.
+-- A plain table, so the staging tables can be dropped afterwards.
 DROP TABLE IF EXISTS transfer_survival;
 CREATE TABLE transfer_survival AS
 WITH evaluated AS (
@@ -237,9 +157,7 @@ WITH evaluated AS (
 )
 SELECT city, generating_route_id, generating_stop_id,
        receiving_route_id, receiving_stop_id, walk_m, walk_seconds,
-       -- NULL means the all-day total; 0-23 is that hour. One view holds both
-       -- so the API never has to compute the hourly breakdown live, which was
-       -- the expensive half of the request.
+       -- NULL is the all-day total; 0-23 is that hour.
        hour_of_day,
        count(*) FILTER (WHERE intended_dep IS NOT NULL)                 AS evaluated,
        count(*) FILTER (WHERE intended_dep IS NOT NULL
@@ -250,10 +168,7 @@ SELECT city, generating_route_id, generating_stop_id,
                           AND caught_dep <= intended_dep)
              / nullif(count(*) FILTER (WHERE intended_dep IS NOT NULL), 0), 1)
                                                                         AS survival_pct,
-       -- The bound the API ranks on. Here as well as in transfer_rollup.sql
-       -- because the API selects this column, and a rebuild from nothing that
-       -- omits it leaves the journey search querying a table that cannot
-       -- answer it.
+       -- Lower Wilson bound; the API ranks on it.
        round((100.0 * wilson_lower(
                  (count(*) FILTER (WHERE intended_dep IS NOT NULL
                                      AND caught_dep IS NOT NULL
@@ -262,12 +177,7 @@ SELECT city, generating_route_id, generating_stop_id,
                                                                         AS survival_lo_pct,
        round(avg(extract(epoch FROM (caught_dep - intended_dep)))
              FILTER (WHERE caught_dep > intended_dep))                  AS avg_penalty_s,
-       -- How long the timetable means you to stand there: from the moment the
-       -- walk is done to the intended vehicle's scheduled departure. This is
-       -- the only defensible wait figure for a transfer. Headway/2 assumes you
-       -- arrive at a random moment, which is exactly what a scheduled
-       -- connection is not, and without any wait at all a journey with two
-       -- changes costs less than the direct ride it replaces.
+       -- Scheduled wait: end of walk to the intended vehicle's departure.
        round(avg(extract(epoch FROM (intended_sched
                  - (scheduled_arrival + make_interval(secs => walk_seconds)))))
              FILTER (WHERE intended_dep IS NOT NULL))                   AS avg_slack_s,
@@ -279,9 +189,7 @@ GROUP BY GROUPING SETS (
     (city, generating_route_id, generating_stop_id,
      receiving_route_id, receiving_stop_id, walk_m, walk_seconds, hour_of_day)
 )
--- Totals need 20 observed transfers to be worth reporting; an hour bucket is
--- necessarily thinner, so it only has to be non-empty. The UI shows the count
--- alongside, so a thin hour is visible as thin rather than hidden.
+-- Totals need 20 observed transfers; an hour bucket only has to be non-empty.
 HAVING count(*) FILTER (WHERE intended_dep IS NOT NULL) >= 1;
 
 CREATE UNIQUE INDEX uq_transfer_survival

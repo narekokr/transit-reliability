@@ -1,26 +1,17 @@
--- Migration 007 — rebuild every derived object against the city dimension
+-- Migration 007: rebuild every derived object against the city dimension.
 --
--- Two things change beyond adding `city` to the joins:
---
--- 1. The timezone is no longer hardcoded. It comes from cities.timezone, so a
---    schedule time is interpreted in its own city's local time.
---
--- 2. Service calendars are handled in both GTFS dialects. Berlin ships
---    calendar.txt with weekday flags; the Dutch feed ships no calendar.txt at
---    all, only calendar_dates.txt listing every operating date explicitly.
---    Both are legal GTFS. A headway view that reads only calendar.txt silently
---    returns nothing for Amsterdam, which would look like "no high-frequency
---    service" rather than "unsupported dialect".
+-- 1. The timezone comes from cities.timezone.
+-- 2. Service calendars are read in both GTFS dialects: Berlin ships
+--    calendar.txt with weekday flags, the Dutch feed ships only
+--    calendar_dates.txt with explicit dates.
 
 -- The lookup index must include city or the enrichment join degrades to a scan.
 DROP INDEX IF EXISTS idx_stop_times_lookup;
 CREATE INDEX idx_stop_times_lookup
     ON stop_times (city, trip_id, stop_id, stop_sequence);
 
--- ---------------------------------------------------------------------------
--- Which weekdays does a service operate on? Normalises the two dialects.
--- dow follows PostgreSQL's EXTRACT(DOW): 0 = Sunday .. 6 = Saturday.
--- ---------------------------------------------------------------------------
+-- Weekdays each service operates on, for both dialects.
+-- dow: 0 = Sunday .. 6 = Saturday.
 CREATE OR REPLACE VIEW v_service_weekdays AS
 -- dialect A: calendar.txt weekday flags
 SELECT city, service_id, d AS dow
@@ -29,16 +20,13 @@ FROM calendar,
                      (4, thursday), (5, friday), (6, saturday)) AS v(d, runs)
 WHERE runs
 UNION
--- dialect B: calendar_dates.txt explicit dates. exception_type 1 = service
--- added on that date, 2 = removed. Only additions describe operation.
+-- dialect B: calendar_dates.txt, exception_type 1 = service added
 SELECT DISTINCT city, service_id,
        EXTRACT(DOW FROM to_date(date, 'YYYYMMDD'))::int
 FROM calendar_dates
 WHERE exception_type = 1;
 
--- ---------------------------------------------------------------------------
--- Clean read surface, now city-aware
--- ---------------------------------------------------------------------------
+-- Clean read surface
 CREATE OR REPLACE VIEW v_stop_events_clean AS
 SELECT
     se.id, se.city, se.trip_id, se.route_id, se.stop_id, se.stop_sequence,
@@ -78,10 +66,7 @@ CREATE OR REPLACE VIEW v_observations AS
 SELECT * FROM v_stop_events_clean
 WHERE is_observed AND delay_source <> 'unknown';
 
--- ---------------------------------------------------------------------------
--- Derived columns (Wu). Unchanged logic, city added to the partition so two
--- cities' identically-numbered trips can never share a window.
--- ---------------------------------------------------------------------------
+-- Derived columns (Wu), partitioned by city
 DROP VIEW IF EXISTS v_trip_segments;
 CREATE VIEW v_trip_segments AS
 WITH ordered AS (
@@ -112,9 +97,7 @@ SELECT
      AND arrival_time < prev_departure_time)         AS anomaly_running_negative
 FROM ordered;
 
--- ---------------------------------------------------------------------------
--- Static scaffolding, rebuilt per city
--- ---------------------------------------------------------------------------
+-- Static objects, per city
 DROP MATERIALIZED VIEW IF EXISTS mv_route_stop_headways;
 CREATE MATERIALIZED VIEW mv_route_stop_headways AS
 WITH weekday_dep AS (
@@ -169,8 +152,7 @@ FROM (
            gb.route_id AS receiving_route_id, b.stop_id AS receiving_stop_id,
            ROUND(ST_Distance(a.geom::geography, b.geom::geography)::numeric, 1) AS walk_m
     FROM stops a
-    -- Transfers are only meaningful within one city, and crossing the boundary
-    -- would also make the 100m test meaningless.
+    -- Transfers stay within one city.
     JOIN stops b
       ON b.city = a.city
      AND ST_DWithin(a.geom::geography, b.geom::geography, 100)

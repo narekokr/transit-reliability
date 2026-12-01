@@ -1,22 +1,11 @@
--- Migration 008 — capture trip-level cancellation
+-- Migration 008: capture trip-level cancellation.
 --
--- GTFS-RT carries schedule_relationship in two places: on the trip, and on
--- each stop_time_update. We stored only the stop-level one. The two publishers
--- use them completely differently:
+-- GTFS-RT carries schedule_relationship on the trip and on each stop. VBB
+-- marks a cancelled trip CANCELED and leaves its stops SCHEDULED; OVapi also
+-- marks the stops SKIPPED. Only the stop-level flag was stored, so cancelled
+-- Berlin trips were counted as having run.
 --
---   VBB          100 trips CANCELED, and 96 of those have every stop still
---                marked SCHEDULED. Cancellation is signalled ONLY on the trip.
---   OVapi      1,998 trips CANCELED, nearly all with their stops also SKIPPED.
---
--- So for Berlin we have been recording cancelled trips as though they ran:
--- the stops look ordinary, carry timestamps, and flow into every metric. That
--- biases punctuality toward whatever a cancelled trip's last prediction said.
--- For Amsterdam the stop-level flag caught it, which is why 47% of its stored
--- rows looked "skipped" while Berlin showed ~2%: not a difference in service,
--- a difference in how each publisher encodes the same fact.
---
--- NULL means the row predates this migration, where trip-level cancellation is
--- simply unknown rather than known-absent.
+-- NULL means the row predates this migration.
 
 ALTER TABLE stop_events
     ADD COLUMN IF NOT EXISTS trip_schedule_relationship INTEGER;
@@ -25,8 +14,7 @@ COMMENT ON COLUMN stop_events.trip_schedule_relationship IS
     'GTFS-RT TripDescriptor.schedule_relationship: 0=SCHEDULED, 1=ADDED, '
     '2=UNSCHEDULED, 3=CANCELED, 5=DUPLICATED, 6=DELETED. NULL = pre-migration.';
 
--- Partial index: the filter below excludes these on every read, and they are a
--- small minority, so indexing only the exceptions keeps it cheap.
+-- Partial index over the cancelled rows only.
 CREATE INDEX IF NOT EXISTS idx_stop_events_trip_cancelled
     ON stop_events (city, start_date, trip_id)
     WHERE trip_schedule_relationship IN (3, 6);
@@ -64,10 +52,7 @@ LEFT JOIN stop_times st
       AND st.trip_id       = se.trip_id
       AND st.stop_id       = se.stop_id
       AND st.stop_sequence = se.stop_sequence
--- Stop-level: 0 = SCHEDULED. 1 = SKIPPED is a stop not served on a running
--- trip; 2 = NO_DATA carries no prediction.
+-- Stop level: 0 = SCHEDULED, 1 = SKIPPED, 2 = NO_DATA.
 WHERE se.schedule_relationship = 0
--- Trip-level: drop whole trips the operator cancelled or withdrew. COALESCE
--- keeps pre-migration rows, where this was never captured, rather than
--- silently deleting the history collected before today.
+-- Trip level: drop cancelled trips. COALESCE keeps pre-migration rows.
   AND COALESCE(se.trip_schedule_relationship, 0) NOT IN (3, 6);

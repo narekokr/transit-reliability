@@ -1,21 +1,8 @@
-# Templated unit: one instance per city.
+# Templated unit, one instance per city; %i is passed to the scraper as --city.
 #
-#   sudo systemctl enable --now transit-scraper@berlin
-#   sudo systemctl enable --now transit-scraper@amsterdam
-#
-# %i is the instance name after the @, passed to the scraper as --city, so both
-# cities run the same code against the same database with no duplicated unit.
-#
-# Running continuously matters for correctness, not just uptime: the feed
-# publishes each trip's schedule ahead of time, and a row only becomes a real
-# observation once the vehicle passes the stop and the scraper is there to
-# capture it. Every minute down is a block of trips frozen as predictions.
-#
-# Install:
 #   sudo cp deploy/transit-scraper@.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now transit-scraper@berlin transit-scraper@amsterdam
-# Watch:
 #   journalctl -u transit-scraper@berlin -f
 
 [Unit]

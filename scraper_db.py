@@ -1,14 +1,12 @@
 """
-GTFS-RT scraper. One implementation, both cities.
+GTFS-RT scraper for both cities.
 
     python scraper_db.py --city berlin
     python scraper_db.py --city amsterdam
 
-Both publishers emit standard GTFS-RT protobuf, so the parser is shared. What
-differs per city is the feed URL, the poll interval, and whether the feed needs
-filtering down to the operator we actually loaded static data for.
+The parser is shared. Per city: the feed URL, the poll interval, and whether
+the feed is filtered to the operator whose static data is loaded.
 
-Install:
     pip install gtfs-realtime-bindings requests psycopg2-binary
 """
 
@@ -26,45 +24,29 @@ CITIES = {
     "berlin": {
         "feed_url": "https://production.gtfsrt.vbb.de/data",
         "poll_interval": 30,
-        # VBB publishes only the region we loaded, so nothing to filter out.
         "filter_to_loaded_routes": False,
     },
     "amsterdam": {
-        # OVapi publishes the entire Netherlands in one feed. We loaded only
-        # GVB (Amsterdam's city operator), so everything else must be dropped
-        # at ingest or stop_events fills with trips that can never join to any
-        # static row.
+        # OVapi publishes the whole Netherlands; only GVB is loaded, so the
+        # rest is dropped at ingest.
         "feed_url": "https://gtfs.ovapi.nl/nl/tripUpdates.pb",
-        # 150 s, not 30. OVapi began returning HTTP 429 on 22 November 2026 and
-        # from the 23rd rejected almost exactly two polls in three: 1,401 of
-        # 2,101 a day, with the 700 that got through spaced ~123 s apart. That
-        # is a publisher limit of roughly one request every two minutes, and it
-        # appeared without any change on this side -- the daily poll count had
-        # fallen, not risen. Polling at 150 s therefore collects the same data
-        # the feed was already willing to give while making ~1,400 fewer
-        # rejected requests a day against someone else's free service. The cost
-        # is recorded honestly: a longer interval means fewer chances to catch
-        # a stop after its vehicle has passed, so Amsterdam observation
-        # completeness is lower from 22 November onward than before it.
+        # OVapi has returned HTTP 429 at shorter intervals since 22 November
+        # 2026 (roughly one request per two minutes is accepted).
         "poll_interval": 150,
         "filter_to_loaded_routes": True,
     },
 }
 
-# The feed republishes each trip's whole remaining schedule, a median of ~12h
-# and up to ~24h ahead for Berlin. Rows that far out are schedule echoes
-# carrying no reliability signal, and re-upserting them every poll costs ~4x
-# the write volume for nothing. A stop always enters the horizon before its
-# vehicle reaches it, so nothing is lost while the scraper runs continuously.
+# The feed republishes each trip's remaining schedule up to a day ahead. Rows
+# further out than this are not stored; a stop always enters the horizon before
+# its vehicle reaches it.
 HORIZON_MINUTES = 60
 
-# How often to re-read the set of route_ids we hold static data for. Feed
-# republishes reassign identifiers, so a set cached for the process lifetime
-# would slowly stop matching.
+# How often to re-read the loaded route_ids, which change when the static feed
+# is republished.
 ROUTE_REFRESH_POLLS = 120
 
-# The adaptive poll interval never grows past this, so a publisher that returns
-# 429 indefinitely degrades the feed rather than silently switching it off.
+# Upper bound for the adaptive poll interval.
 MAX_POLL_INTERVAL = 600
 
 INSERT_SQL = """
@@ -132,10 +114,8 @@ def parse_feed(feed, city, route_filter=None):
         trip_id = tu.trip.trip_id
         route_id = tu.trip.route_id or None
         start_date = tu.trip.start_date or None
-        # Cancellation is signalled here, not on the stops, by at least one of
-        # these publishers: VBB marks the trip CANCELED while leaving every
-        # stop_time_update SCHEDULED. Reading only the stop-level flag records
-        # cancelled trips as though they operated.
+        # VBB signals cancellation on the trip only and leaves the stops
+        # SCHEDULED.
         trip_sr = tu.trip.schedule_relationship
 
         if route_filter is not None and route_id not in route_filter:
@@ -144,12 +124,9 @@ def parse_feed(feed, city, route_filter=None):
         for stu in tu.stop_time_update:
             arr_delay = arr_time = dep_delay = dep_time = None
 
-            # NOTE: protobuf scalar fields return 0 when unset, so HasField is
-            # mandatory here. VBB omits `delay` on ~75% of stop_time_updates
-            # (OVapi on ~31%) while still sending an absolute `time`; reading
-            # .delay directly would record those as "0 seconds late" and
-            # fabricate on-time performance. Absent delay is stored as NULL and
-            # recovered later by joining the absolute time to static stop_times.
+            # HasField is required: protobuf scalars read as 0 when unset, and
+            # both feeds often send an absolute time without a delay. An absent
+            # delay is stored as NULL and derived later from static stop_times.
             if stu.HasField("arrival"):
                 if stu.arrival.HasField("delay"):
                     arr_delay = stu.arrival.delay
@@ -162,9 +139,7 @@ def parse_feed(feed, city, route_filter=None):
                 if stu.departure.HasField("time") and stu.departure.time > 0:
                     dep_time = datetime.fromtimestamp(stu.departure.time, tz=timezone.utc)
 
-            # Drop far-future schedule echoes. Rows already in the past always
-            # satisfy this, so observations are never dropped. Rows with no
-            # timestamp at all are kept.
+            # Drop rows beyond the horizon. Rows without a timestamp are kept.
             if horizon_cutoff is not None:
                 ref = arr_time or dep_time
                 if ref is not None and ref > horizon_cutoff:
@@ -174,9 +149,7 @@ def parse_feed(feed, city, route_filter=None):
                 city, trip_id, route_id, stu.stop_id,
                 stu.stop_sequence if stu.HasField("stop_sequence") else None,
                 start_date, arr_delay, dep_delay, arr_time, dep_time,
-                # 0=SCHEDULED, 1=SKIPPED, 2=NO_DATA — SKIPPED stops are
-                # cancellations, not observations, and must be excluded from
-                # reliability metrics rather than counted as on-time.
+                # 0=SCHEDULED, 1=SKIPPED, 2=NO_DATA
                 stu.schedule_relationship,
                 trip_sr,
                 recorded_at,
@@ -186,17 +159,11 @@ def parse_feed(feed, city, route_filter=None):
 
 
 def write_to_db(conn, rows):
-    """Batch insert with dedup via ON CONFLICT.
+    """Batch upsert via ON CONFLICT.
 
-    execute_values folds the batch into one multi-row INSERT. psycopg2's
-    executemany issues a round-trip per row and manages ~4k rows/s, which is
-    ~35s for a full VBB feed — longer than the poll interval, so the scraper
-    falls permanently behind. This runs ~4x faster.
-
-    A feed can also contain the same (trip, stop, sequence) twice; Postgres
-    rejects a multi-row INSERT that hits the same conflict key twice in one
-    statement, so the batch is de-duplicated in Python first, keeping the last
-    occurrence.
+    execute_values sends one multi-row INSERT. Postgres rejects a statement
+    that hits the same conflict key twice, so the batch is de-duplicated
+    first, keeping the last occurrence.
     """
     deduped = {}
     for r in rows:
@@ -214,11 +181,8 @@ def write_to_db(conn, rows):
 
 
 def log_run(conn, city, **kw):
-    """Record every poll, successful or not.
-
-    Gaps here are the only way to distinguish "no vehicle was late" from "the
-    scraper was down", which the data quality scorecard depends on. Logging
-    must never take the scraper down, so failures are swallowed.
+    """Record every poll, successful or not. Failures here are swallowed so
+    logging cannot stop the scraper.
     """
     try:
         cur = conn.cursor()
@@ -241,9 +205,6 @@ def log_run(conn, city, **kw):
 
 def main():
     ap = argparse.ArgumentParser()
-    # Defaults to berlin so the original single-city unit (transit-scraper.service,
-    # which passes no flag) keeps working. The templated transit-scraper@.service
-    # always passes --city explicitly.
     ap.add_argument("--city", default="berlin", choices=sorted(CITIES))
     ap.add_argument("--db", default=DB_URL)
     args = ap.parse_args()
@@ -300,9 +261,7 @@ def main():
             consecutive_errors = 0
             consecutive_ok += 1
 
-            # Come back down slowly once the feed is accepting polls again, so
-            # that one 429 does not slow the scraper permanently. One step per
-            # 100 clean polls, never below the configured base.
+            # Step back down once per 100 clean polls, never below the base.
             if consecutive_ok % 100 == 0 and interval > cfg["poll_interval"]:
                 interval = max(cfg["poll_interval"], int(interval * 0.8))
                 print(f"[RECOVERED] interval back to {interval}s", flush=True)
@@ -318,13 +277,8 @@ def main():
             status = getattr(resp, "status_code", None)
 
             if status == 429:
-                # Rate limiting is not a transient failure, and retrying sooner
-                # is the wrong response to it: the publisher is saying the
-                # interval itself is too short. A short backoff that resets on
-                # the next success is what pinned this scraper at exactly one
-                # accepted poll in three for four days. Raise the interval
-                # instead, honour Retry-After where the server sends one, and
-                # let it settle at a rate the feed accepts.
+                # Rate limited: raise the interval (honouring Retry-After) rather
+                # than retrying sooner.
                 retry_after = None
                 try:
                     retry_after = int((resp.headers or {}).get("Retry-After", ""))

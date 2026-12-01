@@ -1,13 +1,9 @@
--- Migration 002 — forward data correctness
---
--- 1. ingestion_runs: one row per poll. Without it there is no way to tell
---    "no vehicles were late" from "the scraper was down", which makes the
---    API-uptime and observation-completeness parts of the data quality
---    scorecard uncomputable after the fact.
--- 2. v_stop_events_clean: the canonical read surface. It excludes stops the
---    feed marked SKIPPED/NO_DATA, and fills in the ~76% of delays the feed
---    omits by differencing the absolute arrival timestamp against the static
---    schedule, tagging each value with its provenance.
+-- Migration 002
+-- 1. ingestion_runs: one row per poll, so "nothing was late" can be told from
+--    "the scraper was down".
+-- 2. v_stop_events_clean: the read surface. Excludes SKIPPED/NO_DATA stops and
+--    derives a delay from the static schedule where the feed omits one,
+--    tagging each value with its provenance.
 
 CREATE TABLE IF NOT EXISTS ingestion_runs (
     id              BIGSERIAL PRIMARY KEY,
@@ -29,8 +25,8 @@ CREATE TABLE IF NOT EXISTS ingestion_runs (
 CREATE INDEX IF NOT EXISTS idx_ingestion_runs_city_time
     ON ingestion_runs (city, started_at DESC);
 
--- stop_times PK is (trip_id, stop_sequence); the enrichment join also filters
--- on stop_id, so give it a covering index to keep the view cheap.
+-- The enrichment join also filters on stop_id, which the primary key
+-- (trip_id, stop_sequence) does not cover.
 CREATE INDEX IF NOT EXISTS idx_stop_times_lookup
     ON stop_times (trip_id, stop_id, stop_sequence);
 
@@ -47,15 +43,11 @@ SELECT
     se.departure_time,
     se.recorded_at,
 
-    -- scheduled arrival, rebuilt from the static feed. arrival_time may exceed
-    -- 24:00:00 for trips running past midnight; casting to interval and adding
-    -- it to the service date handles that correctly.
+    -- Scheduled arrival. Cast to interval because GTFS times run past 24:00:00.
     ((se.start_date::date + st.arrival_time::interval)
         AT TIME ZONE 'Europe/Berlin')                AS scheduled_arrival,
 
-    -- canonical delay: trust the feed when it reports one, otherwise derive.
-    -- Derived values agree exactly with the feed on 84% of rows where both
-    -- exist, and fall within 60s on 100% of them.
+    -- Delay: the feed's value when present, otherwise derived.
     COALESCE(
         se.arrival_delay,
         EXTRACT(EPOCH FROM (se.arrival_time
@@ -77,7 +69,5 @@ LEFT JOIN stop_times st
        ON st.trip_id       = se.trip_id
       AND st.stop_id       = se.stop_id
       AND st.stop_sequence = se.stop_sequence
--- 0 = SCHEDULED. 1 = SKIPPED is a cancellation, not a late arrival; 2 = NO_DATA
--- carries no prediction. Both would bias every reliability metric toward
--- "on time" if left in. NULL means the row predates migration 001.
+-- 0 = SCHEDULED, 1 = SKIPPED, 2 = NO_DATA. NULL predates migration 001.
 WHERE se.schedule_relationship = 0;

@@ -1,11 +1,4 @@
--- Which lines run late, and by how much.
---
--- Built on v_observations, so cancelled trips, skipped stops and rows with no
--- recoverable delay are already excluded. One row per route per city.
---
--- Read the median and p95 together. The median says what a typical journey
--- feels like; p95 says how bad the bad days are, and that is what makes a line
--- feel unreliable even when it is usually fine.
+-- Delay per line, one row per route per city, built on v_observations.
 
 CREATE OR REPLACE VIEW v_route_punctuality AS
 SELECT
@@ -28,8 +21,7 @@ JOIN routes r ON r.city = o.city AND r.route_id = o.route_id
 GROUP BY 1, 2, 3, 4;
 
 
--- Same thing split by hour, because a line that is fine off-peak and hopeless
--- at 08:00 averages out to "slightly late" and the average hides the problem.
+-- The same, split by hour.
 CREATE OR REPLACE VIEW v_route_punctuality_hourly AS
 SELECT
     o.city,
@@ -46,13 +38,8 @@ JOIN cities c ON c.city = o.city
 GROUP BY 1, 2, 3, 4;
 
 
--- Does the answer hold up, or is it noise?
---
--- Splits each route's observations by service day into two halves and compares
--- the median delay of one against the other. A route whose lateness is real
--- should land in roughly the same place on different days. A route where the
--- two halves disagree wildly is being driven by one bad afternoon, not by a
--- pattern, no matter how confident the headline number looks.
+-- Stability check: each route's service days are split into two halves and
+-- their median delays compared.
 CREATE OR REPLACE VIEW v_route_punctuality_stability AS
 WITH per_day AS (
     SELECT o.city, o.route_id, o.start_date,

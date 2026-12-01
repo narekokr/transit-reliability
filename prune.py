@@ -1,38 +1,18 @@
 """
-Keep the database to what the analysis actually needs.
+Delete rows the analysis no longer needs.
 
-    python prune.py --dry-run     # report only (default is to report)
-    python prune.py --apply       # actually delete
+    python prune.py --dry-run     # report only (the default)
+    python prune.py --apply       # delete
 
-Three things grow without limit:
+0. stop_events outside the 30-day retention window. Deleting rows does not
+   shrink indexes; only REINDEX does.
+1. Predictions that never resolved: rows still a forecast once their service
+   day is GRACE_DAYS old.
+2. Static schedule rows for trips no observation references and whose service
+   dates have passed.
 
-0. stop_events outside the 30-day retention window. The window is a stated
-   decision, not an oversight, but until 2026-11-17 nothing enforced it and the
-   table had reached 70M rows with 43% of them outside the window. Note that
-   deleting rows does NOT return index space to the operating system — only a
-   REINDEX does — so this bounds the heap and stops future growth rather than
-   recovering what bloat has already cost. Measure index size before blaming
-   row volume for a full disk.
-
-Two more carry no signal at all:
-
-1. Predictions that never resolved. The feed publishes each trip's remaining
-   schedule, so most rows arrive as forecasts. A row becomes an observation
-   when a later poll catches it after the vehicle passed. If the scraper was
-   down at that moment, the row is frozen as a guess forever and can never
-   become anything else. Those are deleted once their service day is well over.
-
-2. Static schedule rows for trips that were never seen. Loads are additive,
-   because dropping old trips would break the join for history already
-   collected. But each VBB republish renews ~58% of trip IDs and adds ~3M
-   stop_times rows, and a trip that no observation references and whose
-   service dates have passed can never be joined to again.
-
-Deliberately NOT pruned, because these are results rather than noise:
-  - cancelled trips and skipped stops (the cancellation rate is a finding)
-  - rows that fail to join the schedule (the join rate is a quality metric)
-  - anomalies such as negative running times (the anomaly rate is reported)
-  - anything from the current or a future service day
+Not pruned: cancelled trips and skipped stops, rows that fail to join the
+schedule, anomalies, and anything from the current or a future service day.
 """
 
 import argparse
@@ -42,17 +22,13 @@ import psycopg2
 
 from config import DB_URL, USER_AGENT  # noqa: E402
 
-# How long after a service day to wait before touching it. Generous, because a
-# trip running past midnight is still resolving, and because a scraper outage
-# may be repaired by a later poll within the same day.
+# Days to wait after a service day before deleting its unresolved predictions.
 GRACE_DAYS = 3
 
-# Static schedule kept this far back regardless of whether anything references
-# it, so a late-arriving observation can still join.
+# Static schedule is kept this far back regardless of references.
 STATIC_KEEP_DAYS = 30
 
-# The retention window for observations themselves. This is the number the
-# thesis commits to; nothing is archived.
+# Retention window for observations.
 RETENTION_DAYS = 30
 
 
@@ -75,21 +51,15 @@ def main():
     cur = conn.cursor()
 
     # --- 0. observations outside the retention window --------------------
-    # start_date is TEXT holding YYYYMMDD, which sorts lexicographically, so a
-    # string comparison is both correct and index-friendly. Comparing it to a
-    # date would raise "operator does not exist: text < date".
+    # start_date is TEXT holding YYYYMMDD, so it is compared as a string.
     retention_cutoff = (date.today() - timedelta(days=RETENTION_DAYS)).strftime("%Y%m%d")
     cur.execute("SELECT COUNT(*) FROM stop_events WHERE start_date < %s",
                 (retention_cutoff,))
     stale = cur.fetchone()[0]
     print(f"observations older than {retention_cutoff}: {stale:,}")
     if args.apply and stale:
-        # One city-day per statement. A single DELETE of tens of millions of
-        # rows holds one transaction open for its whole duration, writes that
-        # much WAL before anything can be reclaimed, and keeps autovacuum from
-        # freeing a single page until it commits. Per city-day also matches the
-        # leading columns of uq_stop_events_dedup (city, start_date, ...), so
-        # each statement uses the index instead of scanning the table.
+        # One city-day per statement: short transactions, and each uses
+        # uq_stop_events_dedup (city, start_date, ...).
         cur.execute(
             "SELECT DISTINCT city, start_date FROM stop_events "
             "WHERE start_date < %s ORDER BY 2, 1", (retention_cutoff,))
@@ -101,9 +71,7 @@ def main():
             print(f"  {day} {city}: deleted {cur.rowcount:,}")
         print(f"  {removed:,} rows removed in total")
         if args.vacuum:
-            # Returns the pages to the table's free space map so the heap stops
-            # growing. It does NOT shrink the file, and it does NOT shrink the
-            # indexes; that needs REINDEX.
+            # Frees pages for reuse; does not shrink the file or the indexes.
             print("  vacuuming stop_events (this takes a while)...")
             cur.execute("VACUUM (ANALYZE) stop_events")
 
@@ -124,9 +92,7 @@ def main():
 
     # --- 2. unreferenced static schedule ---------------------------------
     # A trip is prunable when nothing observed it and every date its service
-    # runs on has passed. calendar_dates covers the Dutch dialect; calendar
-    # covers Berlin's. A service with no calendar entry at all is left alone
-    # rather than guessed at.
+    # runs on has passed. A service with no calendar entry is left alone.
     prunable = """
         FROM trips t
         WHERE NOT EXISTS (SELECT 1 FROM stop_events se

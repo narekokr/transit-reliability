@@ -1,5 +1,4 @@
--- Data quality scorecard. Run any time: psql -d transitdb -f quality_report.sql
--- Every number here traces to a single query, per the thesis constraint.
+-- Data quality scorecard: psql -d transitdb -f quality_report.sql
 
 \echo '### 1. INGESTION HEALTH (last 24h) ###'
 SELECT
@@ -67,9 +66,7 @@ WHERE recorded_at > now() - interval '24 hours';
 
 \echo ''
 \echo '### 7b. MONOTONICITY ANOMALIES (Wu rule-based inference) ###'
--- Times must strictly advance along a trip. A negative running time means the
--- vehicle reached stop n before leaving stop n-1; a negative dwell means it
--- departed before it arrived. Both are impossible and both occur in this feed.
+-- Times must advance along a trip: negative running times and negative dwells.
 SELECT
     COUNT(running_time)                                    AS measurable_segments,
     COUNT(*) FILTER (WHERE anomaly_running_negative)       AS negative_running,

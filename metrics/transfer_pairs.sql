@@ -1,32 +1,14 @@
--- Which transfers are worth measuring. Rebuilt weekly, not nightly: the set
--- changes when the timetable changes, not when a day of observations lands.
+-- Which transfers are worth measuring. Rebuilt weekly: the set changes with
+-- the timetable, not with a day of observations.
 --
--- Counting sightings reads stop_events directly. Through v_observations it
--- joins 11M events to 11M schedule rows merely to count how often a line is
--- seen at a stop, which the count does not need. The looser threshold admits
--- a few legs that never join to the schedule; those produce no evaluated
--- transfers downstream and fall out there instead.
---
--- Known limitation, and a direct consequence of the incremental design. The
--- >= 20 threshold is measured against the current window, so the set grows as
--- collection does: it went from 33,301 pairs to 38,480 between two rebuilds
--- here. transfer_counts only computes service days it has not stored, so the
--- days already in it hold no rows for a newly admitted pair, and that pair's
--- history starts at this rebuild rather than reaching back thirty days.
---
--- Left as is rather than fixed by truncating transfer_counts, which would put
--- the whole window back in the queue for the sake of pairs that only just
--- became measurable. The effect is visible instead of hidden: such a pair
--- carries a small service_days and a correspondingly wide Wilson interval, so
--- it sorts below the pairs with real history rather than above them.
+-- Sightings are counted from stop_events directly. The >= 20 threshold is
+-- measured against the current window, so the set grows over time, and a
+-- newly admitted pair has no rows in transfer_counts for days already stored.
+-- Such a pair shows a small service_days and a wide Wilson interval.
 
 \set window_days 30
 
--- ---------------------------------------------------------------------------
--- Timetable-derived scaffolding. Both objects below depend on the static GTFS
--- feed, not on observations, so they belong on the weekly schedule with it
--- rather than in the nightly job.
--- ---------------------------------------------------------------------------
+-- Timetable-derived objects; they depend on static GTFS only.
 
 DROP MATERIALIZED VIEW IF EXISTS mv_route_patterns CASCADE;
 CREATE MATERIALIZED VIEW mv_route_patterns AS
@@ -42,11 +24,8 @@ WITH trip_len AS (
 )
 SELECT tl.city, tl.route_id, tl.direction_id,
        st.stop_id, st.stop_sequence,
-       -- Scheduled times carried along so a journey can be costed in minutes
-       -- rather than in stops. Without them the search ranks a detour via the
-       -- airport alongside a direct ride, because 84 stops and 4 stops are
-       -- both just "a number of hops". GTFS times are text and run past 24h
-       -- for after-midnight service, hence interval rather than time.
+       -- Scheduled times, so a journey can be costed in minutes. Interval, not
+       -- time, because GTFS times run past 24:00.
        st.arrival_time::interval   AS sched_arr,
        st.departure_time::interval AS sched_dep
 FROM trip_len tl
@@ -59,17 +38,8 @@ CREATE INDEX idx_route_patterns_stop ON mv_route_patterns (city, stop_id);
 CREATE INDEX idx_route_patterns_route ON mv_route_patterns (city, route_id, stop_id);
 
 
--- Which hours of the day each line actually runs.
---
--- mv_route_patterns cannot answer this: it carries one representative trip per
--- route, so it knows the shape of the line and nothing about its service span.
--- Without this the journey search offers night buses at nine in the morning,
--- because "what connects these two stations" has no clock in it.
---
--- Counted from the timetable rather than from observations: a line that runs
--- at 03:00 runs at 03:00 whether or not we happened to be collecting then, and
--- service hours should not move with our uptime. GTFS times run past 24:00 for
--- after-midnight service, so the hour is taken modulo 24 -- 25:10 is 01:10.
+-- Hours of the day each line runs, from the timetable (hour modulo 24), so
+-- the journey search does not offer lines outside their service span.
 DROP MATERIALIZED VIEW IF EXISTS mv_route_hours CASCADE;
 CREATE MATERIALIZED VIEW mv_route_hours AS
 SELECT st.city, t.route_id,
@@ -126,8 +96,7 @@ JOIN _lc rl ON rl.city = tc.city AND rl.route_id = tc.receiving_route_id
 JOIN stops  s  ON s.city  = tc.city AND s.stop_id  = tc.generating_stop_id
 JOIN routes rg ON rg.city = tc.city AND rg.route_id = tc.generating_route_id
 JOIN routes rr ON rr.city = tc.city AND rr.route_id = tc.receiving_route_id
--- One entry per line pair per station. A big interchange has the same pair on
--- several platforms and a passenger takes the shortest walk.
+-- One entry per line pair per station.
 ORDER BY tc.city, rg.route_short_name, rr.route_short_name, s.stop_name, tc.walk_m;
 COMMIT;
 

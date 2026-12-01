@@ -1,44 +1,19 @@
-# One HTTPS origin for the whole app: the built React bundle as static files,
-# and /api/* reverse-proxied to uvicorn on loopback.
+# One HTTPS origin: the built React bundle as static files, and /api/*
+# reverse-proxied to uvicorn on loopback.
 #
-# __SITE_ADDR__ is substituted by provision.sh, which defaults to berdam.dev.
-# Override it with SITE_ADDR=... to serve somewhere else.
-#
-# There is deliberately no tls block and no global options block. Caddy asks
-# Let's Encrypt for an ordinary 90-day certificate the first time it starts and
-# renews it at about day 60, with nobody watching.
-#
-# THIS USED TO BE MUCH MORE DELICATE. Until 2026-11-02 the site was a bare IP
-# address, which needed two workarounds that are now gone:
-#
-#   - an explicit "shortlived" ACME profile, because that is the only profile
-#     Let's Encrypt issues IP-address certificates under, and they live 160
-#     hours -- just under a week. A renewal that quietly stopped working took
-#     the site off the air within days rather than within the quarter.
-#   - a default_sni global option, because clients send no SNI for a bare IP.
-#     Caddy fell back to the address the connection arrived on, which on GCE is
-#     the *private* NIC address (10.132.0.2 -- the public IP is 1:1 NAT'd and
-#     never appears on the interface), found no certificate for it, and aborted
-#     every single handshake with a TLS "internal error".
-#
-# A hostname gets SNI like anything else, so both are unnecessary, and so is
-# the urgency behind deploy/check-cert.sh.
+# __SITE_ADDR__ is substituted by provision.sh (default berdam.dev). Caddy
+# obtains and renews the certificate itself.
 __SITE_ADDR__ {
 	encode zstd gzip
 
-	# Same origin as the page, so the browser sends no preflight and the API
-	# needs no CORS header. api.py keeps its permissive CORS middleware for
-	# dev.sh, where the Vite server really is a different origin, and for a
-	# frontend hosted on Vercel calling this host directly.
+	# Same origin as the page, so no CORS is involved.
 	handle /api/* {
 		reverse_proxy 127.0.0.1:8000
 	}
 
 	handle {
 		root * /var/www/transit
-		# Vite fingerprints every asset it emits, so they can be cached hard;
-		# index.html must not be, or a deploy is invisible until the browser
-		# decides otherwise.
+		# Vite fingerprints its assets, so they are cached; index.html is not.
 		@assets path /assets/*
 		header @assets Cache-Control "public, max-age=31536000, immutable"
 		header /index.html Cache-Control "no-cache"
@@ -53,22 +28,13 @@ __SITE_ADDR__ {
 	}
 }
 
-# One canonical hostname. Serving the app on both would split the access log
-# and make every shared link ambiguous, so www is a redirect, not a second
-# copy. Caddy gets a certificate for this name too, which is why the www DNS
-# record has to exist before this block does.
+# www redirects to the canonical hostname. Its DNS record must exist.
 www.__SITE_ADDR__ {
 	redir https://__SITE_ADDR__{uri} permanent
 }
 
-# The app lived on this bare IP until 2026-11-02 and the address is still in
-# the git history, in older CLAUDE.md revisions, and in anyone's bookmarks.
-# There is no certificate for it any more, so https://34.38.66.157 fails at the
-# handshake and cannot be rescued here -- fixing that would mean reintroducing
-# the shortlived IP certificate this commit exists to remove. But port 80 needs
-# no certificate, so an http:// visit can at least be told where the app went
-# instead of dead-ending. Scheme is pinned to http:// deliberately: this block
-# must never try to serve TLS.
+# The app was served on this IP until 2026-11-02. Plain http is redirected;
+# there is no certificate for the IP.
 http://34.38.66.157 {
 	redir https://__SITE_ADDR__{uri} permanent
 }

@@ -4,19 +4,11 @@ Keep static GTFS in step with what the realtime feeds reference.
     python refresh_static.py            # check every city, load what changed
     python refresh_static.py --dry-run  # only report what would happen
 
-Why this exists: VBB republished its static feed within two weeks of the first
-download and renewed ~58% of trip IDs in doing so. Realtime rows referencing
-the new IDs could no longer join to a schedule, so their delays could not be
-derived and the join rate fell from 98% to 12%. One service day was lost for
-good because a version came and went between two manual downloads.
-
-Each run sends a HEAD request per feed (a few hundred bytes), and downloads
-only when the fingerprint changed. Loads are additive (ON CONFLICT DO NOTHING
-in load_gtfs.py), so older trip IDs stay and historical rows keep their join.
-Every version is kept as a dated zip, up to KEEP_ARCHIVES per city, so any
-result can be reproduced against the exact schedule that was live.
-
-Meant to run hourly from cron; see the bottom of this file.
+Publishers republish their static feeds and renew trip IDs when they do, after
+which realtime rows no longer join. Each run sends a HEAD request per feed and
+downloads only when the fingerprint changed. Loads are additive, so older trip
+IDs keep their join. Every version is kept as a dated zip, up to KEEP_ARCHIVES
+per city. Runs hourly from cron.
 """
 
 import argparse
@@ -39,13 +31,10 @@ KEEP_ARCHIVES = 7
 
 FEEDS = {
     "berlin":    {"url": "https://www.vbb.de/gtfs", "agency": None},
-    # The whole Netherlands; filtered to GVB on load, as in the original load.
     "amsterdam": {"url": "https://gtfs.ovapi.nl/nl/gtfs-nl.zip", "agency": "GVB"},
 }
 
-# Refreshed after any load. mv_route_stops feeds the transfer view, so it goes
-# first and gets fresh statistics before the next one reads it: skipping that
-# ANALYZE once turned a 5-second rebuild into a 3m41s one.
+# Refreshed after any load, in this order, each followed by ANALYZE.
 MATVIEWS = ["mv_route_stops", "mv_route_stop_headways", "mv_transfer_candidates"]
 
 
@@ -74,8 +63,7 @@ def download(url, dest):
         with open(part, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
-    # A truncated download would load as a partial schedule without any error,
-    # so the archive is validated before it is trusted.
+    # Validate the archive: a truncated download would load without error.
     with zipfile.ZipFile(part) as z:
         bad = z.testzip()
         if bad:
@@ -98,8 +86,7 @@ def refresh_matviews():
     for t in ("stops", "trips", "stop_times", "routes", "calendar", "calendar_dates"):
         cur.execute(f"ANALYZE {t}")
     for mv in MATVIEWS:
-        # CONCURRENTLY keeps the dashboard readable during the rebuild; every
-        # one of these has the unique index that requires.
+        # CONCURRENTLY needs the unique index each of these has.
         cur.execute(f"REFRESH MATERIALIZED VIEW CONCURRENTLY {mv}")
         cur.execute(f"ANALYZE {mv}")
         log(f"refreshed {mv}")
@@ -161,10 +148,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-# Installed in the user crontab (no sudo), hourly at :17:
-#
-#   17 * * * * cd /home/narek/Desktop/FUB/Thesis && /usr/bin/flock -n /tmp/transit_static.lock /home/narek/miniconda3/envs/Thesis/bin/python3 refresh_static.py >> logs/refresh_static.log 2>&1
-#
-# flock stops a slow load from overlapping the next hour's run.
-# Remove with:  crontab -e   (delete the line)

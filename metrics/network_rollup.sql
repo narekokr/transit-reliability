@@ -1,26 +1,13 @@
--- Network-level punctuality, precomputed so a page can read it.
+-- Network-level punctuality, precomputed into tables for the API.
 --
--- v_route_punctuality already answers these questions, but it is a plain view
--- over v_observations: every call re-joins six million stop events to the
--- schedule. That is fine for a report generated once and written to a file,
--- which is what dashboard.py does, and useless behind an endpoint someone is
--- clicking filters on. These tables are the same numbers, computed once.
---
--- Note what could not follow transfer_survival's incremental design. Survival
--- is a ratio of counts, and counts add, so a day can be computed once and
--- summed forever. A median does not add: the median of thirty days is not any
--- function of thirty daily medians. So this rebuilds the whole window in one
--- pass, and the window is what makes that affordable rather than any clever
--- structure. It is the clearest case in the project of the metric's algebra
--- deciding the schema.
+-- Medians do not add across days, so the whole window is rebuilt in one pass.
 --
 --     psql -v ON_ERROR_STOP=1 -f metrics/network_rollup.sql
 
 \set window_days 30
 
--- One pass over the window, with the schedule attached. Everything below is
--- an aggregate of this. v_stop_events_clean's predicates are inlined rather
--- than selected through the view so the window filter reaches the scan.
+-- One pass over the window with the schedule attached. v_stop_events_clean's
+-- predicates are inlined so the window filter reaches the scan.
 DROP TABLE IF EXISTS _obs;
 CREATE UNLOGGED TABLE _obs AS
 SELECT se.city, se.route_id, se.start_date,
@@ -40,8 +27,7 @@ LEFT JOIN stop_times st ON st.city = se.city AND st.trip_id = se.trip_id
                        AND st.stop_sequence = se.stop_sequence
 WHERE se.schedule_relationship = 0
   AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6])
-  -- is_observed: the vehicle had actually reached the stop when we saw the
-  -- row. Predictions about the future are not measurements.
+  -- is_observed: the vehicle had reached the stop when the row was seen.
   AND se.arrival_time IS NOT NULL
   AND se.arrival_time <= se.recorded_at
   AND se.start_date::date > current_date - :window_days;
@@ -49,8 +35,7 @@ CREATE INDEX ON _obs (city, route_id);
 ANALYZE _obs;
 
 
--- Headline figures, one row per city. This is the top of the page, and the
--- only place the two cities are directly comparable without a filter.
+-- Headline figures, one row per city.
 DROP TABLE IF EXISTS network_summary;
 CREATE TABLE network_summary AS
 WITH obs AS (
@@ -75,30 +60,10 @@ WITH obs AS (
                  / nullif(count(*), 0), 1)                       AS pct_late_1min,
            round(100.0 * count(*) FILTER (WHERE delay_seconds <  -60)
                  / nullif(count(*), 0), 1)                       AS pct_early_1min,
-           -- How finely does this publisher actually state a delay?
-           --
-           -- The data quality finding of Sec. 4 turned into a column. It is
-           -- measured, never configured: a third city classifies itself the
-           -- day it is added, and if VBB starts emitting seconds this stops
-           -- saying 60 without anyone editing anything.
-           --
-           -- These ride inside the percentile aggregate rather than in a CTE
-           -- of their own. 'feed' is a subset of the <> 'unknown' this CTE
-           -- already filters to, so FILTER reaches it, and the counts cost
-           -- nothing beyond the scan being made anyway. Written as a separate
-           -- CTE it was a second pass over 37M rows for four integers.
-           --
-           -- Two restrictions are load-bearing:
-           --   delay_source = 'feed'  -- a derived delay is our own arithmetic
-           --                             and is per-second by construction, so
-           --                             counting it measures us, not VBB.
-           --   delay_seconds <> 0     -- zero is a multiple of 60 and is also
-           --                             the modal value, so it drags every
-           --                             city toward 60 and destroys the clean
-           --                             1/60 null.
-           -- _obs already drops cancelled trips, which matters here because
-           -- those rows echo the scheduled time back with delay exactly 0 and
-           -- would pile onto that same point.
+           -- Delay resolution of the feed, measured from the data. Only
+           -- feed-stated delays count (derived ones are per-second by
+           -- construction), and zeros are excluded because zero is a multiple
+           -- of 60 and the modal value.
            count(*) FILTER (WHERE delay_source = 'feed' AND delay_seconds <> 0)
                                                              AS n_stated,
            count(*) FILTER (WHERE delay_source = 'feed' AND delay_seconds <> 0
@@ -125,12 +90,9 @@ SELECT c.city, c.full_name, :window_days AS window_days,
                                                         AS pct_delay_on_minute,
        round(100.0 * d.n_on_minute_incl_zero
              / nullif(d.n_stated_incl_zero, 0), 1)      AS pct_delay_on_minute_incl_zero,
-       -- The implied resolution, in seconds. Chance alignment is 1/60; a
-       -- publisher emitting whole minutes lands near 100%. The threshold is
-       -- ten times chance, which no feed observed here comes anywhere near
-       -- from either side -- Berlin sits around 80%, Amsterdam around 1%.
-       -- NULL means not enough stated delays to judge, which is honest and
-       -- is not the same as "per second".
+       -- Implied resolution in seconds. Chance alignment on a whole minute is
+       -- 1/60; the threshold is ten times that. NULL means too few stated
+       -- delays to judge.
        CASE WHEN coalesce(d.n_stated, 0) < 10000 THEN NULL
             WHEN d.n_on_minute::numeric / d.n_stated >= 10.0 / 60 THEN 60
             ELSE 1 END                                  AS delay_resolution_s,
@@ -167,10 +129,8 @@ WITH base AS (
            percentile_cont(0.5) WITHIN GROUP (ORDER BY delay_seconds) AS med
     FROM _obs WHERE delay_source <> 'unknown' GROUP BY 1, 2, 3
 ), halves AS (
-    -- Split each line's service days in two and compare the halves. A line
-    -- whose lateness is a pattern lands in the same place on both; one driven
-    -- by a single bad afternoon does not. Printing a headline delay without
-    -- this is how a route with four observations becomes "the worst line".
+    -- Split each line's service days in two and compare the halves, to
+    -- separate a stable pattern from one bad day.
     SELECT city, route_id,
            percentile_cont(0.5) WITHIN GROUP (ORDER BY med)
                FILTER (WHERE half = 1)::int AS median_half1_s,
@@ -211,8 +171,7 @@ CREATE UNIQUE INDEX uq_route_punctuality_hourly
     ON route_punctuality_hourly (city, route_id, hour_of_day);
 
 
--- The delay distribution, bucketed. Drawn as a histogram, and the reason the
--- median alone is not enough: the shape is asymmetric and the tail is long.
+-- Delay distribution, bucketed for the histogram.
 DROP TABLE IF EXISTS delay_histogram;
 CREATE TABLE delay_histogram AS
 SELECT city,

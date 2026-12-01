@@ -4,7 +4,7 @@ import "./App.css";
 
 const API = import.meta.env.VITE_API ?? "http://127.0.0.1:8000";
 
-// GTFS route_type, both the extended codes VBB uses and the basic ones OVapi does.
+// GTFS route_type: the extended codes (VBB) and the basic ones (OVapi).
 const MODES = {
   0: "Tram", 1: "Metro", 2: "Rail", 3: "Bus", 4: "Ferry",
   100: "Rail", 106: "Regional", 109: "S-Bahn", 400: "U-Bahn", 700: "Bus",
@@ -29,11 +29,8 @@ function verdict(pct) {
   return { label: "unreliable", tone: "critical" };
 }
 
-// What the empty fields suggest, per city. A Berlin example while Amsterdam
-// is selected is worse than no example at all, because the pickers only ever
-// match within the city you are in -- typing the suggestion would find
-// nothing. Every name here is one the scraper has seen and the station field
-// one with measured transfers; the journey pair returns results at min_obs=20.
+// Placeholder examples per city; the pickers only match within the selected
+// city.
 const EXAMPLES = {
   berlin: {
     from: "S Ostkreuz Bhf (Berlin)",
@@ -46,12 +43,10 @@ const EXAMPLES = {
     station: "Sloterdijk",
   },
 };
-// ?city= comes off the query string, so it need not be one of the two.
 const examplesFor = (city) => EXAMPLES[city] ?? EXAMPLES.berlin;
 
-// Shared by the station field and the two journey endpoints. scope=all is for
-// journey endpoints, which need not be interchanges; the connection view wants
-// only stations where a transfer has actually been measured.
+// Station search field. scope=all for journey endpoints, scope=transfers for
+// the connection view.
 function StationPicker({ id, label, placeholder, city, value, onPick, scope = "transfers" }) {
   const [query, setQuery] = useState(value ?? "");
   const [open, setOpen] = useState(false);
@@ -117,8 +112,7 @@ function HourlyChart({ rows }) {
       {data.map((d, h) => {
         const x = PAD_L + h * slot + 2;
         const w = Math.max(2, slot - 5);
-        // An hour with no sightings is drawn as an empty slot, not as 0%:
-        // "we never looked" and "nobody made it" are different claims.
+        // An hour with no sightings is an empty slot, not 0%.
         if (!d || d.survival_pct == null) {
           return <rect key={h} x={x} y={plot - 3} width={w} height={3} className="empty" />;
         }
@@ -139,8 +133,7 @@ function HourlyChart({ rows }) {
   );
 }
 
-// One journey: the lines in order, the changes between them, and what the
-// whole thing is likely to cost.
+// One journey: the lines in order, the changes, and the totals.
 function JourneyRow({ j, selected, onSelect }) {
   const legs = [
     { line: j.line1, type: j.type1 },
@@ -149,8 +142,7 @@ function JourneyRow({ j, selected, onSelect }) {
   ].filter((l) => l.line);
   const changes = [j.change1, j.change2].filter(Boolean);
   const direct = j.transfers === 0;
-  // Coloured and ranked on the lower bound, so a connection seen six times
-  // cannot look as good as one measured all month.
+  // Coloured and ranked on the lower Wilson bound.
   const v = verdict(direct ? null : j.survival_lo);
 
   return (
@@ -208,23 +200,18 @@ function JourneyView({ city, onCity }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [minObs, setMinObs] = useState(20);
-  // Defaults to now, because "when does this journey happen" has an obvious
-  // answer and leaving it open lets night buses compete with daytime lines.
+  // Defaults to the current hour.
   const [hour, setHour] = useState(new Date().getHours());
   // Which journey is drawn, and the coordinates to draw it with.
   const [picked, setPicked] = useState(null);
   const [route, setRoute] = useState(null);
 
   useEffect(() => { setOrigin(null); setDest(null); setData(null); }, [city]);
-  // The first journey is the quickest one, and drawing it without being asked
-  // is what makes the map obviously part of the answer rather than a widget
-  // beside it. Clicking another row replaces it; clicking the drawn one
-  // clears it.
+  // Draw the quickest journey by default. Clicking another row replaces it;
+  // clicking the drawn one clears it.
   useEffect(() => { setPicked(data?.journeys?.length ? 0 : null); }, [data]);
 
-  // ?from=&to= opens a journey directly, the way ?station= opens a station.
-  // Both ends have to be resolved to coordinates before the map can pin them,
-  // which is the same lookup the drawn route uses.
+  // ?from=&to= opens a journey directly.
   const [deepLink] = useState(() => {
     const u = new URLSearchParams(window.location.search);
     const from = u.get("from"), to = u.get("to");
@@ -244,9 +231,7 @@ function JourneyView({ city, onCity }) {
       .catch(() => {});
   }, [deepLink, city]);
 
-  // Clicking the map fills the same two fields the text boxes fill. Third
-  // click starts a new journey rather than silently moving one end, because
-  // there is no way to tell which end a user meant to replace.
+  // Clicking the map fills the two fields; a third click starts a new journey.
   const pickOnMap = (s) => {
     const st = { stop_name: s.station, lat: s.lat, lon: s.lon };
     if (!origin || dest) { setOrigin(st); setDest(null); }
@@ -273,19 +258,12 @@ function JourneyView({ city, onCity }) {
 
   const best = data?.journeys?.length ? data.journeys : null;
 
-  // A journey comes back as station *names*; the map needs coordinates. The
-  // two ends already have theirs from whichever picker set them -- asking the
-  // server again would put the pin somewhere slightly different, because the
-  // map centres a station on the platforms it has observations for and the
-  // stops table knows every platform that ever carried the name. So only the
-  // changes are looked up.
+  // A journey comes back as station names; the map needs coordinates. The
+  // two ends keep the coordinates their picker set, so only the changes are
+  // looked up.
   useEffect(() => {
-    // origin and dest are checked here, not only picked and best, because
-    // they are cleared a render earlier than the results they belong to:
-    // clearing an end -- or typing a character into either field, which the
-    // picker reports as onPick(null) -- leaves last search's journeys in
-    // place for one render. Reading an end off them then throws and takes the
-    // page down with it.
+    // origin and dest are cleared a render before the results that belong to
+    // them, so they are checked here as well.
     if (picked == null || !best || !origin || !dest) { setRoute(null); return; }
     const j = best[picked];
     const mid = [j.change1, j.change2].filter(Boolean);
@@ -305,8 +283,7 @@ function JourneyView({ city, onCity }) {
         const at = new Map(d.stations.map((s) => [s.station, s]));
         setRoute(seq.map((n) => ({ station: n, ...(ends[n] ?? at.get(n)) })));
       })
-      // Without the changes there is still a line worth drawing between the
-      // ends, so fall back to that rather than to nothing.
+      // Without the changes, draw a line between the two ends.
       .catch(() => live && setRoute(seq.map((n) => ({ station: n, ...ends[n] }))));
     return () => { live = false; };
   }, [picked, best, city, origin, dest]);
@@ -404,8 +381,7 @@ function TransferView({ city }) {
 
   useEffect(() => { setStation(null); setPicked(null); setResult(null); }, [city]);
 
-  // Deep link: ?station=...&from=U6&to=221 opens straight on a result, so a
-  // specific finding can be sent to someone rather than described.
+  // Deep link: ?station=...&from=U6&to=221 opens straight on a result.
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
     const st = u.get("station");
@@ -552,8 +528,7 @@ function TransferView({ city }) {
 }
 
 
-// Delay distribution. Bars are 60-second buckets; the two end buckets are
-// open-ended, which the labels say rather than pretending the axis stops.
+// Delay distribution in 60-second buckets; the two end buckets are open-ended.
 function DelayHistogram({ rows }) {
   const max = Math.max(1, ...rows.map((r) => r.n));
   const H = 140, W = 720, PAD_L = 6, PAD_B = 20, PAD_T = 6;
@@ -594,8 +569,7 @@ function DelayHistogram({ rows }) {
   );
 }
 
-// One line's median delay through the day. Seconds, signed, so early service
-// reads as early rather than as a small positive number.
+// One line's median delay through the day, in signed seconds.
 function HourlyDelay({ rows }) {
   const byHour = new Map(rows.map((r) => [r.hour_of_day, r]));
   const vals = rows.map((r) => r.median_delay_s);
@@ -642,16 +616,11 @@ function HourlyDelay({ rows }) {
 
 const secs = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${Math.round(v)}s`);
 
-// Has the API declared this cross-city column off limits? The verdict is the
-// server's; this only reads it. Defaulting to "not blocked" when the field is
-// missing is deliberate -- an older deployment should render as it always did
-// rather than show a warning it cannot explain.
+// Whether the API marks this cross-city column as not comparable. A missing
+// field counts as comparable, for older deployments.
 const blocked = (cmp, col) => Boolean(cmp?.[col] && cmp[col].comparable === false);
 
-// Survival as a risk. Liu et al. define the metric this way round (RoMT), and
-// the user study found that the one participant who could explain a survival
-// figure did it by converting back to the risk. So print both and stop making
-// people do the subtraction.
+// Survival as a risk (Liu and Miller's RoMT); both are printed.
 function risk(pct) {
   if (pct == null) return null;
   const miss = 100 - pct;
@@ -662,9 +631,7 @@ function risk(pct) {
 
 function NetworkView({ city }) {
   const [summary, setSummary] = useState(null);
-  // Which cross-city columns the API says may be compared. Kept in state
-  // rather than derived here: the rule is a property of the data and belongs
-  // where the data is, not in a component.
+  // Which cross-city columns the API says may be compared.
   const [cmp, setCmp] = useState(null);
   const [rows, setRows] = useState([]);
   const [hist, setHist] = useState([]);
@@ -867,17 +834,12 @@ function NetworkView({ city }) {
 
 export default function App() {
   const [city, setCity] = useState("berlin");
-  // The map is the landing view: it shows both cities' worth of real data
-  // without the visitor having to pick two stations first, which is what a
-  // demo needs. ?mode= below still overrides it.
+  // The map is the landing view; ?mode= overrides it.
   const [mode, setMode] = useState("map");
 
   useEffect(() => {
     const u = new URLSearchParams(window.location.search);
     if (u.get("city")) setCity(u.get("city"));
-    // "transfer" belongs here: TransferView already honours ?station=&from=&to=,
-    // but without the tab itself being addressable that deep link could never
-    // be opened from a cold URL.
     if (["journey", "network", "map", "transfer"].includes(u.get("mode"))) setMode(u.get("mode"));
   }, []);
 

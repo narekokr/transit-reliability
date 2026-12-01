@@ -1,34 +1,17 @@
--- Additive punctuality counts per stop per service day.
+-- Additive punctuality counts per stop per service day, for the map.
 --
--- The map needs punctuality per *stop*; route_punctuality has it per route,
--- and a route's figure cannot be pushed down to the stops it serves.
+-- Only counts and sums are stored, so days add. The map shows the share of
+-- arrivals more than five minutes late and not a median, which cannot be
+-- stored this way and is flat under Berlin's minute rounding.
 --
--- Everything stored here is a count or a sum, so it adds. That is not an
--- accident of what the map happens to need: it is the reason the map can show
--- a *median* of nothing. The one aggregate that would have been natural here
--- -- median delay per stop -- is the one that cannot be stored this way, and
--- it is also the one Berlin's minute-rounded feed makes useless: half of its
--- observed rows are exactly zero, so a median map would be a flat field. The
--- share of arrivals more than five minutes late survives that rounding and
--- varies from 0 to 62 percent across stations.
---
--- So this is the third place in the project where the metric's algebra and
--- the storage design turned out to be the same question, and the first where
--- the data quality finding chose the metric.
---
--- Keyed on stop_id, never on stop_name. Grouping platforms into a station is
--- done at read time, where it is a presentation choice and cannot orphan
--- stored history -- see the transfer_counts defect for what the other way
--- round costs.
+-- Keyed on stop_id; grouping platforms into a station happens at read time.
 --
 --     psql -v ON_ERROR_STOP=1 -f metrics/stop_counts.sql            -- nightly
 --     psql -v ON_ERROR_STOP=1 -v max_days=30 -f metrics/stop_counts.sql  -- seed
 
 \set window_days 30
 
--- How many missing days one run may process. Same reasoning as
--- transfer_counts: a backlog is caught up over several nights rather than in
--- one long job.
+-- Maximum number of missing days per run.
 \if :{?max_days}
 \else
   \set max_days 3
@@ -39,7 +22,7 @@ CREATE TABLE IF NOT EXISTS stop_day_counts (
     stop_id       text   NOT NULL,
     service_day   date   NOT NULL,
     observations  bigint NOT NULL,
-    -- Sums, not averages. An average cannot be added to tomorrow's.
+    -- Sums, not averages, so days can be added.
     sum_delay_s   numeric,
     n_late_5min   bigint NOT NULL,
     n_late_1min   bigint NOT NULL,
@@ -51,11 +34,8 @@ CREATE TABLE IF NOT EXISTS stop_day_counts (
 CREATE INDEX IF NOT EXISTS idx_stop_day_counts_day
     ON stop_day_counts (service_day);
 
--- Which days still need computing. Today is excluded: it is still being
--- collected. Probing "does this city have this day" is one lookup per
--- city-day against uq_stop_events_dedup, whose leading columns are
--- (city, start_date); asking stop_events which days it holds would read all
--- of it.
+-- Days still to compute, excluding today. Probed against uq_stop_events_dedup
+-- (city, start_date) to avoid scanning stop_events.
 DROP TABLE IF EXISTS _sd_todo;
 CREATE UNLOGGED TABLE _sd_todo AS
 SELECT DISTINCT to_char(g.day, 'YYYYMMDD') AS start_date
@@ -83,15 +63,9 @@ ANALYZE _sd_days;
 SELECT count(*) AS days, min(start_date) AS from_day, max(start_date) AS to_day
 FROM _sd_todo;
 
--- One pass per day, led by (city, start_date) so the day filter reaches the
--- index rather than being applied after a stop's whole history is walked.
---
--- The schedule join is LEFT: a row whose feed states a delay needs no
--- schedule at all, and requiring one would silently drop the 1.6 percent of
--- Berlin rows that never match static GTFS. Rows with neither a stated delay
--- nor a schedule to difference against carry no measurement and are excluded
--- by the HAVING below -- this is v_observations' delay_source <> 'unknown',
--- inlined so the window filter reaches the scan.
+-- One pass per day, led by (city, start_date). The schedule join is LEFT
+-- because a row with a feed-stated delay needs no schedule; rows with neither
+-- are excluded by the HAVING below.
 INSERT INTO stop_day_counts
     (city, stop_id, service_day, observations,
      sum_delay_s, n_late_5min, n_late_1min, n_early_1min)
@@ -114,8 +88,7 @@ FROM (
                            AND st.stop_sequence = se.stop_sequence
     WHERE se.schedule_relationship = 0
       AND coalesce(se.trip_schedule_relationship, 0) <> ALL (ARRAY[3, 6])
-      -- is_observed: the vehicle had reached the stop when the row was
-      -- published. A prediction about the future is not a measurement.
+      -- is_observed: the vehicle had reached the stop when the row was seen.
       AND se.arrival_time IS NOT NULL
       AND se.arrival_time <= se.recorded_at
 ) e

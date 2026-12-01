@@ -1,14 +1,9 @@
 """
-API behind the Transfer Checker UI.
+API behind the web app.
 
     uvicorn api:app --reload --port 8000
 
-Reads the same database as everything else, via config.py, so pointing it at
-the VM is a matter of PGPORT/PGPASSWORD rather than a code change.
-
-The headline endpoint answers the question the thesis is actually about: given
-that I am on line A and want line B at this station, how often does that
-connection actually work, and what does it cost me when it doesn't.
+Reads the database configured in config.py.
 """
 
 import os
@@ -23,9 +18,8 @@ from config import DB_URL
 
 app = FastAPI(title="Transit Transfer Checker")
 
-# The React dev server runs on another port, so the browser treats it as a
-# different origin. Wide open is fine for something that only ever listens on
-# localhost behind an SSH tunnel.
+# Permissive CORS for local development, where the Vite server is a different
+# origin. In production Caddy serves both from one origin.
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
 )
@@ -52,16 +46,11 @@ def cities():
 @app.get("/api/stations")
 def stations(city: str = "berlin", q: str = Query("", min_length=0), limit: int = 20,
              scope: str = "transfers"):
-    """Stations matching a search string.
+    """Stations matching a search string, grouped by name (a station is
+    several stop_ids).
 
-    Grouped by name rather than stop_id: a passenger thinks in stations, while
-    the feed thinks in platforms, and a big interchange is dozens of stop_ids.
-
-    scope=transfers lists only stations that host a measured transfer, which is
-    what the single-connection view can say anything about. scope=all lists
-    every station some route serves, because a journey's endpoints need not be
-    interchanges -- a terminus hosts no transfer at all and is still somewhere
-    people travel to.
+    scope=transfers lists only stations that host a measured transfer;
+    scope=all lists every station some route serves.
     """
     if scope not in ("transfers", "all"):
         raise HTTPException(400, "scope must be 'transfers' or 'all'")
@@ -103,10 +92,8 @@ def stations(city: str = "berlin", q: str = Query("", min_length=0), limit: int 
 
 @app.get("/api/transfers")
 def transfers(city: str = "berlin", station: str = "", limit: int = 200):
-    """Line-to-line connections available at a station, with observation counts.
-
-    Only pairs where both sides have been observed are worth offering: without
-    sightings on both legs there is nothing to compute a probability from.
+    """Line-to-line connections at a station, with observation counts. Only
+    pairs observed on both sides are returned.
     """
     with db() as cur:
         cur.execute(
@@ -134,18 +121,9 @@ def transfers(city: str = "berlin", station: str = "", limit: int = 200):
         return cur.fetchall()
 
 
-# Liu et al.: a transfer is missed when the vehicle the timetable intended you
-# to catch has already gone by the time you are standing at the receiving stop.
-# Survival is the share that are not missed; the penalty is how long the next
-# one takes to turn up.
-# Liu et al.: a transfer is missed when the vehicle the timetable intended you
-# to catch has already gone by the time you are standing at the receiving stop.
-# Survival is the share that are not missed; the penalty is how long the next
-# one takes to turn up.
-#
-# One pass, not two. Overall and hourly come back together via GROUPING SETS:
-# running the whole computation twice doubled the cost and tipped past the
-# statement timeout once the VM had a few million observations behind it.
+# Liu and Miller: a transfer is missed when the intended vehicle has departed
+# before the passenger reaches the receiving stop. Overall and hourly figures
+# come back in one pass via GROUPING SETS.
 SURVIVAL_SQL = """
 WITH rec AS MATERIALIZED (
     SELECT o.start_date,
@@ -214,10 +192,8 @@ def survival(city: str = "berlin", g_route: str = "", g_stop: str = "",
     args = dict(city=city, g_route=g_route, g_stop=g_stop, r_route=r_route,
                 r_stop=r_stop, walk_s=walk_s, days=days)
     with db() as cur:
-        # Prefer the nightly precompute: the same figure as a lookup rather
-        # than a ~26s computation. It only holds pairs with at least 20
-        # observed transfers, so anything thinner still falls through to the
-        # live query rather than silently reporting nothing.
+        # Prefer the precomputed table. It only holds pairs with at least 20
+        # observed transfers; anything thinner falls through to the live query.
         cur.execute("SELECT to_regclass('public.transfer_survival') IS NOT NULL AS ok")
         if cur.fetchone()["ok"]:
             cur.execute("""
@@ -249,33 +225,18 @@ def survival(city: str = "berlin", g_route: str = "", g_stop: str = "",
 
 
 # ---------------------------------------------------------------------------
-# Journey search: A to B with up to two transfers, each one scored by measured
-# survival.
+# Journey search: A to B with up to two transfers, each scored by measured
+# survival. Searched one transfer forward from the origin and one backward
+# from the destination, joined on the middle route.
 #
-# Searched from both ends and joined in the middle. Expanding two transfers
-# forward means (routes at origin) x (stops downstream) x (transfers there) x
-# (stops downstream again) x (transfers there), which runs to millions of
-# combinations. Searching one transfer forward from the origin and one
-# backward from the destination leaves two sets of a few hundred rows that
-# meet on the middle route, and the whole search stays under 200ms.
+# The survival of a two-transfer journey is the product of the two transfer
+# probabilities, which assumes independence; treat it as an upper bound.
 #
-# The survival of a two-transfer journey is the product of its two transfer
-# probabilities. That assumes the two are independent, which is not strictly
-# true: one delayed vehicle can cause both misses. Treat it as an upper bound
-# on a joint probability, not a measurement of one. Single-transfer figures
-# are measured directly and carry no such assumption.
+# The CTEs are MATERIALIZED because the planner underestimates them and would
+# otherwise re-evaluate the inner frontier per outer row.
 #
-# Every frontier is MATERIALIZED on purpose. Postgres estimates these CTEs at
-# one to three rows where they return hundreds, and on that estimate it
-# re-evaluates the inner frontier once per outer row: 21 seconds for a journey
-# between two adjacent stations whose frontiers are only a few hundred rows
-# each. Materializing computes each one once.
-#
-# Wait time is deliberately not modelled. In-vehicle time comes from the
-# schedule and walking time from the transfer's distance, but how long you
-# stand on the platform depends on the headway of the line you are catching,
-# which is a separate measurement. The honest claim here is in-vehicle plus
-# walking, labelled as such.
+# Journey time is in-vehicle plus walking; platform waiting is not modelled.
+# ---------------------------------------------------------------------------
 JOURNEY_SQL = """
 WITH fwd AS MATERIALIZED (
     -- every (route, direction) leaving the origin, and every stop it then
@@ -460,8 +421,7 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
     """Journeys from one station to another, ranked by time, scored by survival.
 
     hour restricts the result to lines running at that time of day, each leg
-    checked at the hour it would be boarded. Left out, the search ignores the
-    clock, which lets a night bus pair outrank the lines that run in daylight.
+    checked at the hour it would be boarded.
     """
     if not origin or not dest:
         raise HTTPException(400, "origin and dest are required")
@@ -482,8 +442,6 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
     return {
         "origin": origin, "dest": dest, "city": city, "hour": hour,
         "journeys": rows,
-        # Said once, here, so the UI can show it rather than imply precision
-        # the number does not have.
         "note": ("Survival for a two-transfer journey is the product of its two "
                  "transfer probabilities and assumes they are independent, so it "
                  "is an upper bound. The figure after it is the lower end of the "
@@ -499,26 +457,15 @@ def journey(city: str = "berlin", origin: str = "", dest: str = "",
     }
 
 
-# Columns whose value depends on the resolution the publisher states delays
-# at. A median or a percentile taken over minute-rounded values is not the
-# same measurement as one taken over per-second values, so these may not be
-# compared between cities whose feeds disagree about resolution.
-#
-# Thresholded counts are deliberately absent. "More than five minutes late"
-# survives rounding: a delay of 5:30 lands on 5:00 or 6:00 and only an exact
-# 300 s boundary case changes side, which is an edge effect and not a bias.
-# That is why the map metric is a threshold count and not a median.
+# Columns whose value depends on the feed's delay resolution; not comparable
+# between cities whose feeds differ. Thresholded counts are not listed: they
+# are affected only at the exact boundary.
 RESOLUTION_SENSITIVE = ("median_delay_s", "p95_delay_s")
 
 
 def _comparability(rows):
-    """Which cross-city columns this data actually supports.
-
-    The user study found that nobody reading two medians side by side
-    inferred that they were measured at different resolutions, and the page
-    gave them no reason to. The fix is not a longer caption. It is that the
-    endpoint says so in the payload, so no client can render the comparison
-    unqualified without ignoring a field.
+    """Which cross-city columns may be compared, given each feed's delay
+    resolution.
     """
     res = {r["city"]: r.get("delay_resolution_s") for r in rows}
     known = {c: v for c, v in res.items() if v is not None}
@@ -543,17 +490,8 @@ def _comparability(rows):
 
 @app.get("/api/network")
 def network():
-    """Headline figures for every city, side by side.
-
-    This is the comparison the whole schema exists to make: the same query
-    over the same columns, answered for two feeds that share nothing but the
-    GTFS spec. Any column where the two cities differ for reasons of
-    publishing rather than of service is a finding, not a bug.
-
-    Which is why the response is not a bare list. It carries, beside the
-    figures, the resolution each publisher states delays at and an explicit
-    verdict on which columns may be compared across cities. A caption can be
-    skipped; a field that says comparable=false has to be handled.
+    """Headline figures for every city, with each feed's delay resolution and
+    a verdict on which columns are comparable across cities.
     """
     with db() as cur:
         cur.execute("SELECT to_regclass('public.network_summary') IS NOT NULL AS ok")
@@ -565,8 +503,7 @@ def network():
     return {"cities": rows, "comparability": _comparability(rows)}
 
 
-# Sorting is user-supplied, so the column name cannot be. Whitelisted here and
-# interpolated by name, never by value from the request.
+# Whitelist of sortable columns; interpolated by name.
 LINE_SORTS = {
     "late": "pct_late_5min DESC NULLS LAST",
     "median": "median_delay_s DESC NULLS LAST",
@@ -582,11 +519,8 @@ def lines(city: str = "berlin", q: str = "", mode: int | None = None,
           min_obs: int = 200, sort: str = "late", limit: int = 60):
     """Per-line punctuality, filtered and sorted.
 
-    min_obs defaults high on purpose. A line seen twenty times has a median
-    delay, and printing it beside one seen fifty thousand times invites the
-    reader to compare them. half_gap_s is the honest companion: the gap
-    between the median of the line's first half of service days and its
-    second. Large means the headline is one bad afternoon.
+    half_gap_s is the gap between the median delay of the line's first half
+    of service days and its second; a large value means an unstable figure.
     """
     if sort not in LINE_SORTS:
         raise HTTPException(400, f"sort must be one of {', '.join(LINE_SORTS)}")
@@ -633,10 +567,8 @@ def line(city: str = "berlin", route_id: str = ""):
 
 @app.get("/api/delays")
 def delays(city: str = "berlin"):
-    """The delay distribution, bucketed in 60-second steps from -5 to +15 min.
-
-    Bucket 0 is everything earlier than -5 min and bucket 21 everything later
-    than +15 min, so the tails are visible as tails rather than dropped.
+    """The delay distribution in 60-second buckets from -5 to +15 min.
+    Buckets 0 and 21 hold the two tails.
     """
     with db() as cur:
         cur.execute("SELECT to_regclass('public.delay_histogram') IS NOT NULL AS ok")
@@ -653,11 +585,7 @@ def delays(city: str = "berlin"):
 
 
 # ---------------------------------------------------------------------------
-# Map
-#
-# The viewport is a spatial predicate. Panning the map re-runs a bounding-box
-# query against idx_stops_geom rather than filtering a list client-side, which
-# is the only reason a 42,000-stop layer can be served from a 2 GB machine.
+# Map: stations are fetched by bounding box against idx_stops_geom.
 # ---------------------------------------------------------------------------
 
 STATION_LOCATE_SQL = """
@@ -683,16 +611,8 @@ GROUP BY s.stop_name
 
 @app.get("/api/stations/locate")
 def stations_locate(city: str = "berlin", names: str = ""):
-    """Coordinates for several station names at once, pipe-separated.
-
-    One request rather than one per station: a journey has at most four of
-    them -- origin, up to two changes, destination -- and all four are wanted
-    at the same instant, when a journey is picked.
-
-    Names that match nothing are simply absent from the reply. The caller
-    already has the name and can draw the rest of the journey without them;
-    failing the whole request because one station is unlocatable would lose
-    the three that are.
+    """Coordinates for several station names at once, pipe-separated. Names
+    that match nothing are absent from the reply.
     """
     wanted = [n for n in (names.split("|") if names else []) if n.strip()]
     if not wanted:
@@ -754,13 +674,8 @@ def map_stops(city: str = "berlin", bbox: str = "",
               days: int = 30, min_obs: int = 50, limit: int = 3000):
     """Stations inside a bounding box, with punctuality.
 
-    bbox is west,south,east,north in WGS84 degrees -- the map viewport,
-    handed straight to ST_MakeEnvelope.
-
-    days selects the window at request time rather than at build time. That is
-    possible only because everything stored per stop is a count or a sum: the
-    7-day view and the 30-day view are two different sums over the same rows,
-    not two different tables.
+    bbox is west,south,east,north in WGS84 degrees. days selects the window
+    at request time, which works because the stored values are counts and sums.
     """
     with db() as cur:
         cur.execute("SELECT to_regclass('public.stop_day_counts') IS NOT NULL AS ok")
@@ -819,11 +734,8 @@ LIMIT %(limit)s
 @app.get("/api/map/station")
 def map_station(city: str = "berlin", station: str = "",
                 min_obs: int = 20, limit: int = 120):
-    """Every measured transfer at one station, with both ends' coordinates.
-
-    Drawn rather than tabulated, this is what the survival number actually
-    describes: two stops, the walk between them, and how often the connection
-    held. The walking distance is the PostGIS one the metric itself used.
+    """Every measured transfer at one station, with both ends' coordinates
+    and the walking distance the metric used.
     """
     if not station:
         raise HTTPException(400, "station is required")
@@ -841,13 +753,7 @@ def map_station(city: str = "berlin", station: str = "",
 
 @app.get("/api/health")
 def health():
-    """Cheap liveness check.
-
-    This used to count rows in v_observations, which joins every stop event to
-    the schedule: seconds of work on a few million rows, and a 500 once it
-    passed the statement timeout. ingestion_runs is small and answers the only
-    question worth asking here, which is whether collection is alive.
-    """
+    """Liveness check, read from ingestion_runs."""
     with db() as cur:
         cur.execute("""
             SELECT city,

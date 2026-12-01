@@ -1,18 +1,7 @@
--- Migration 010 — expose the segment's starting instant on v_trip_segments
+-- Migration 010: expose prev_departure_time on v_trip_segments.
 --
--- The buffer time index is defined over travel time, and a passenger's travel
--- time from A to B is `arrival at B - departure from A`. That interval includes
--- the dwells at every stop in between, which are part of the journey and a real
--- source of its variability.
---
--- v_trip_segments already computes LAG(departure_time) in order to derive
--- running_time, but it does not select it, so a consumer summing running_time
--- over a span silently omits every intermediate dwell. Reconstructing it from
--- sum(running_time) + sum(dwell_time) - last dwell works but is fragile: one
--- NULL departure_time nulls the whole sum.
---
--- Exposing the column is the honest fix. Nothing else about the view changes;
--- the definition below is 007's with one line added.
+-- Travel time from A to B is arrival at B minus departure from A, dwells
+-- included. The view is 007's with one column added.
 
 DROP VIEW IF EXISTS v_trip_segments;
 CREATE VIEW v_trip_segments AS

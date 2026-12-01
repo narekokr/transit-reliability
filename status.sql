@@ -1,8 +1,5 @@
--- Quick health check. Run after sourcing .env:
---     cd ~/Thesis && set -a && . ./.env && set +a && psql -f status.sql
---
--- Shorter than quality_report.sql: this answers "is collection healthy and is
--- the day actually covered", not "is the data any good".
+-- Collection health check:
+--     set -a && . ./.env && set +a && psql -f status.sql
 
 \echo '### POLLS, LAST 24H ###'
 SELECT city,
@@ -39,8 +36,7 @@ GROUP BY 1 ORDER BY 1;
 
 \echo ''
 \echo '### HOUR-OF-DAY COVERAGE — the point of moving to a server ###'
--- On the laptop, 02:00-08:00 was empty and the morning peak was never seen.
--- Every hour should now have observations.
+-- Every hour of the day should have observations.
 SELECT extract(hour FROM arrival_time AT TIME ZONE 'Europe/Berlin')::int AS hour,
        count(*) FILTER (WHERE city = 'berlin')    AS berlin,
        count(*) FILTER (WHERE city = 'amsterdam') AS amsterdam

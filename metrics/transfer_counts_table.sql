@@ -1,6 +1,4 @@
--- Table definition for the incremental transfer counts, in its own file
--- because both the nightly job and the one-off seed need it to exist and
--- neither should own it.
+-- Table for the incremental transfer counts.
 CREATE TABLE IF NOT EXISTS transfer_counts (
     city                text NOT NULL,
     generating_route_id text NOT NULL,
@@ -9,9 +7,7 @@ CREATE TABLE IF NOT EXISTS transfer_counts (
     receiving_stop_id   text NOT NULL,
     walk_m              double precision,
     walk_seconds        integer,
-    -- A normal row covers one day. The seeded baseline covers the range the
-    -- old full-rebuild table was computed over, which is why this is a range
-    -- rather than a single date.
+    -- A row normally covers one day.
     period_start        date NOT NULL,
     period_end          date NOT NULL,
     hour_of_day         integer,

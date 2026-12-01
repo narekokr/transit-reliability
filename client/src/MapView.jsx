@@ -9,9 +9,7 @@ const CITIES = {
   amsterdam: { label: "Amsterdam", centre: [52.3720,  4.8940], zoom: 12 },
 };
 
-// Fixed thresholds, not quantiles. Quantile breaks would make the same colour
-// mean one thing in Berlin and another in Amsterdam, which is exactly the
-// comparison the rest of the app exists to make honest.
+// Fixed thresholds, not quantiles, so a colour means the same in both cities.
 const BINS = [
   { max: 2,        label: "under 2%" },
   { max: 5,        label: "2 – 5%" },
@@ -20,29 +18,18 @@ const BINS = [
   { max: Infinity, label: "20% and over" },
 ];
 
-// One hue, light to dark, five ordinal steps. The dark set is stepped for the
-// dark surface rather than flipped, and both were checked against the
-// lightness-band, step-gap and surface-contrast rules.
+// One hue, light to dark, five steps; separate sets for light and dark themes.
 const RAMP_LIGHT = ["#86b6ef", "#5598e7", "#2a78d6", "#1c5cab", "#104281"];
 const RAMP_DARK  = ["#184f95", "#256abf", "#3987e5", "#6da7ec", "#b7d3f6"];
 
-// Journey marks. Deliberately off the sequential ramp: the ramp encodes
-// punctuality, and a start pin is not a punctuality value. Origin and
-// destination differ in lightness as well as hue, so which end is which does
-// not depend on seeing colour.
+// Journey marks, off the sequential ramp. Origin and destination differ in
+// lightness as well as hue.
 const PICK_A     = "#1f7a4d";
 const PICK_B     = "#c2410c";
 const PICK_ROUTE = "#7c3aed";
 
-// Esri's grey canvas, in two layers: an unlabelled base below the stations and
-// the street names above them, so a label never hides a station and a station
-// never hides a label.
-//
-// CARTO's Positron was the first choice and is the better-looking basemap, but
-// basemaps.cartocdn.com now stamps "API KEY REQUIRED" across every tile it
-// serves anonymously. This one needs no key and is the same design idea: grey,
-// desaturated, built to sit under data. Note Esri orders the path {z}/{y}/{x},
-// not Leaflet's usual {z}/{x}/{y}.
+// Esri grey canvas in two layers: an unlabelled base below the stations and
+// labels above them. Esri orders the path {z}/{y}/{x}.
 const ESRI = "https://services.arcgisonline.com/ArcGIS/rest/services/Canvas";
 const TILES = {
   light: { base: "World_Light_Gray_Base", labels: "World_Light_Gray_Reference" },
@@ -62,17 +49,14 @@ function prefersDark() {
 
 const binIndex = (pct) => BINS.findIndex((b) => pct < b.max);
 
-// Area, not radius, carries the observation count: a station seen ten times as
-// often should look ten times as big, and doubling the radius quadruples it.
+// Area, not radius, carries the observation count.
 function radiusFor(observations) {
   const r = Math.sqrt(observations) / 14;
   return Math.max(3.5, Math.min(13, r));
 }
 
-// city alone is the punctuality map. The journey planner passes picking, the
-// two ends and a chosen journey, and gets clicks back through onPick -- one
-// map component, so the basemap, the ramp and the viewport query cannot drift
-// apart between the two views.
+// city alone is the punctuality map. The journey planner also passes picking,
+// the two ends and a chosen journey, and gets clicks back through onPick.
 export default function MapView({
   city,
   picking = false,
@@ -91,8 +75,7 @@ export default function MapView({
   const reqId = useRef(0);
 
   const [days, setDays] = useState(30);
-  // Lower when picking: a journey may well start at a stop with a handful of
-  // sightings, and a start you cannot click is worse than a thin estimate.
+  // Lower when picking, so thinly observed stops can still be chosen.
   const [minObs, setMinObs] = useState(picking ? 20 : 50);
   const [stations, setStations] = useState([]);
   const [capped, setCapped] = useState(false);
@@ -101,19 +84,15 @@ export default function MapView({
   const [selected, setSelected] = useState(null);
   const [transfers, setTransfers] = useState(null);
   const [dark, setDark] = useState(prefersDark);
-  // ?station=... selects one as soon as it appears in view, so a particular
-  // interchange can be linked to rather than described in words.
+  // ?station=... selects a station as soon as it appears in view.
   const [wanted, setWanted] = useState(
     () => new URLSearchParams(window.location.search).get("station"));
 
   const ramp = dark ? RAMP_DARK : RAMP_LIGHT;
-  // A journey is "shown" only once there is a line to draw, not merely once
-  // two ends are set -- otherwise picking the second end would blank the map
-  // you were picking it on.
+  // A journey is shown once there is a line to draw.
   const journeyShown = picking && route?.length > 1;
 
-  // Follow the OS theme while the page is open, so the basemap and the ramp
-  // never disagree with the rest of the UI.
+  // Follow the OS theme.
   useEffect(() => {
     const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
     if (!mq) return;
@@ -125,12 +104,10 @@ export default function MapView({
   // --- map construction, once -------------------------------------------
   useEffect(() => {
     if (map.current || !holder.current) return;
-    // preferCanvas: several thousand circle markers as SVG elements is a
-    // DOM node each and pans at single-digit frames per second.
+    // preferCanvas: several thousand SVG circle markers pan too slowly.
     const m = L.map(holder.current, { preferCanvas: true, zoomControl: true, maxZoom: TILE_MAXZOOM })
       .setView(CITIES[city].centre, CITIES[city].zoom);
-    // Labels live in their own pane above the data, so street names stay
-    // readable without a station ever hiding behind one.
+    // Labels live in their own pane above the data.
     m.createPane("labels");
     m.getPane("labels").style.zIndex = 650;
     m.getPane("labels").style.pointerEvents = "none";
@@ -191,7 +168,7 @@ export default function MapView({
         .finally(() => mine === reqId.current && setLoading(false));
     };
 
-    // Panning fires continuously; only the viewport you stop on is worth a query.
+    // Debounce: query only the viewport the user stops on.
     const schedule = () => { clearTimeout(timer); timer = setTimeout(load, 300); };
     m.on("moveend", schedule);
     load();
@@ -209,19 +186,14 @@ export default function MapView({
     const layer = dataLayer.current;
     if (!layer) return;
     layer.clearLayers();
-    // A drawn journey is a thin line through a field of several hundred dots,
-    // which is the one thing it cannot be read against. The stations step
-    // aside until the journey is cleared -- and because that also removes
-    // everything clickable, the control that brings them back sits next to
-    // the map rather than somewhere further down the page.
+    // Stations are hidden while a journey is drawn.
     if (picking && route?.length > 1) return;
     const ring = dark ? "#1a1a19" : "#fcfcfb";
     for (const s of stations) {
       const pct = Number(s.pct_late_5min);
       const marker = L.circleMarker([Number(s.lat), Number(s.lon)], {
         radius: radiusFor(Number(s.observations)),
-        // A surface-coloured ring keeps two adjacent stations readable as two
-        // marks rather than one blob.
+        // A surface-coloured ring separates adjacent stations.
         color: ring, weight: 1.5,
         fillColor: ramp[binIndex(pct)], fillOpacity: 0.85,
       });
@@ -267,9 +239,7 @@ export default function MapView({
         { sticky: true });
       layer.addLayer(line);
     }
-    // A transfer is tens of metres long; from across the city it is a dot.
-    // Rather than guess a zoom, fit the view to the walks actually drawn, so
-    // the frame is the size of the thing being shown.
+    // Fit the view to the walks drawn.
     const m = map.current;
     if (!m) return;
     const drawn = layer.getLayers();
@@ -282,9 +252,7 @@ export default function MapView({
   }, [transfers]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // --- the two ends, and the journey chosen between them -----------------
-  //
-  // Kept in its own layer so a pan that refetches the stations never disturbs
-  // it: the ends are a decision the user made, not a property of the viewport.
+  // Kept in their own layer, so refetching stations does not disturb them.
   const nameOf = (s) => s?.station ?? s?.stop_name ?? null;
   const lastFit = useRef("");
 
@@ -314,10 +282,8 @@ export default function MapView({
     pin(origin, "A", PICK_A);
     pin(dest, "B", PICK_B);
 
-    // Straight segments from station to station -- the stations a journey
-    // passes through, not the path the vehicle takes. The schedule gives us
-    // stop sequences, not shapes, so drawing a curve here would be drawing
-    // something we did not measure.
+    // Straight segments between stations: the schedule gives stop sequences,
+    // not shapes.
     const pts = (route ?? []).filter((r) => r?.lat != null)
                              .map((r) => [Number(r.lat), Number(r.lon)]);
     if (pts.length > 1) {
@@ -325,7 +291,7 @@ export default function MapView({
         color: PICK_ROUTE, weight: 3.5, opacity: 0.9,
         dashArray: "8 6", interactive: false,
       }).addTo(layer);
-      // The changes themselves, which are the part of a journey that can fail.
+      // The changes.
       for (const r of (route ?? []).slice(1, -1)) {
         if (r?.lat == null) continue;
         L.circleMarker([Number(r.lat), Number(r.lon)], {
@@ -336,8 +302,7 @@ export default function MapView({
       }
     }
 
-    // Frame the thing the user just changed, and only then: refitting on every
-    // render would fight the panning they do to choose the second end.
+    // Refit only when the ends or the journey change.
     const key = [nameOf(origin), nameOf(dest),
                  (route ?? []).map((r) => r?.station).join(">")].join("|");
     if (key === lastFit.current) return;
@@ -353,10 +318,7 @@ export default function MapView({
     <>
       <section>
         <div className="knob">
-          {/* Crossing cities is a map action, so it belongs on the map and not
-              only in the page header, which is a scroll away once you have
-              panned somewhere. It is the header's control, not a second piece
-              of state: both set the same city. */}
+          {/* Same state as the header's city control. */}
           {onCity && (
             <span className="cityswitch">
               <span className="small muted">City</span>
@@ -406,8 +368,8 @@ export default function MapView({
 
         <div ref={holder} className={picking ? "map mapinline" : "map"} />
 
-        {/* Not the hidden attribute: .maplegend sets display:flex, and an
-            author rule beats the user agent's hidden {display:none}. */}
+        {/* Not the hidden attribute: .maplegend sets display:flex, which
+            overrides it. */}
         {!journeyShown && (
           <div className="maplegend">
             <span className="small muted">More than 5 min late</span>

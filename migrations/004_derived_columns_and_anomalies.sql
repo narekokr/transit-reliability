@@ -1,19 +1,12 @@
--- Migration 004 — derived columns (Wu et al. rule-based inference)
+-- Migration 004: derived columns (Wu et al.)
 --
--- The buffer time index is defined over travel time, and nothing in
--- stop_events holds one: it stores instants per stop, never the interval
--- between stops. Wu's inference step supplies the two missing quantities:
+--   running time  R = arrival here - departure from the previous stop
+--   dwell time    W = departure here - arrival here
 --
---   running time  R_ta = A_ta - D_(t-1)a   (arrival here - departure from previous stop)
---   dwell time    W_ta = D_ta - A_ta       (departure here - arrival here)
---
--- Wu also imposes monotonicity: arrival and departure must strictly advance
--- along a trip. They null out violations because they feed an LSTM. We flag
--- instead — the anomaly rate is itself a result the scorecard has to report,
--- and nulling destroys the evidence.
+-- Monotonicity violations are flagged, not nulled, so the anomaly rate stays
+-- measurable.
 
--- Dropped rather than replaced: CREATE OR REPLACE cannot add or reorder
--- columns in an existing view. Nothing depends on this view yet.
+-- Dropped, because CREATE OR REPLACE cannot change a view's column list.
 DROP VIEW IF EXISTS v_trip_segments;
 
 CREATE VIEW v_trip_segments AS
@@ -27,8 +20,7 @@ WITH ordered AS (
         LAG(o.stop_sequence)  OVER w AS prev_stop_sequence,
         LAG(o.departure_time) OVER w AS prev_departure_time
     FROM v_observations o
-    -- rows without a sequence cannot be ordered within the trip, so they can
-    -- never form a segment (about 2% of the feed)
+    -- Rows without a sequence cannot be ordered within the trip.
     WHERE o.stop_sequence IS NOT NULL
     WINDOW w AS (PARTITION BY o.trip_id, o.start_date ORDER BY o.stop_sequence)
 )
@@ -40,32 +32,22 @@ SELECT
 
     departure_time - arrival_time AS dwell_time,
 
-    -- Only a gap of exactly one is a real segment. stop_sequence is contiguous
-    -- in this feed (every step is +1), so the previous *observed* stop being
-    -- seq-1 proves nothing was skipped. When the scraper missed the
-    -- intervening stop, LAG would otherwise silently span several segments and
-    -- report the total as one.
+    -- Only consecutive stop_sequence values form a segment; otherwise LAG
+    -- would span a stop the scraper missed.
     CASE WHEN prev_stop_sequence = stop_sequence - 1
          THEN arrival_time - prev_departure_time END AS running_time,
 
     (prev_stop_sequence = stop_sequence - 1) AS is_adjacent,
 
-    -- Wu's monotonicity violations. Both are physically impossible.
+    -- Monotonicity violations.
     (departure_time < arrival_time)                                   AS anomaly_dwell_negative,
     (prev_stop_sequence = stop_sequence - 1
      AND arrival_time < prev_departure_time)                          AS anomaly_running_negative
 FROM ordered;
 
 
--- ---------------------------------------------------------------------------
--- Scheduled headways, from static GTFS only. Needed to decide where excess
--- wait time is even defined: it is a high-frequency measure, conventionally
--- headway <= 10 min, because below that passengers stop consulting timetables.
---
--- Restricted to weekday services. stop_times carries a time but no date, so
--- mixing weekday and weekend patterns would interleave departures that never
--- actually run on the same day and understate every headway.
--- ---------------------------------------------------------------------------
+-- Scheduled headways from static GTFS, weekday services only. Used to decide
+-- where excess wait time is defined (headway <= 10 min).
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_route_stop_headways AS
 WITH weekday_dep AS (

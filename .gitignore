@@ -8,7 +8,7 @@ gtfs_data/
 gtfs_nl/
 *.zip
 
-# Raw protobuf dump used by the early scrape.py experiments
+# Raw protobuf dump from early experiments
 /data
 
 # Generated output

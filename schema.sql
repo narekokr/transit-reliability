@@ -1,18 +1,9 @@
--- ============================================
--- Transit Reliability Database — Schema v1
--- Run this on a fresh PostgreSQL 15+ database
--- ============================================
+-- Transit reliability database: base schema. PostgreSQL 15+ with PostGIS.
+-- Apply the files in migrations/ afterwards, in order.
 
--- Step 0: Create the database (run this separately if needed)
--- CREATE DATABASE transitdb;
-
--- Step 1: Extensions
 CREATE EXTENSION IF NOT EXISTS postgis;
--- CREATE EXTENSION IF NOT EXISTS timescaledb;  -- uncomment later when you move to Supabase/Neon
 
--- ============================================
--- STATIC GTFS TABLES (loaded from the zip)
--- ============================================
+-- Static GTFS tables
 
 CREATE TABLE IF NOT EXISTS agencies (
     agency_id       TEXT PRIMARY KEY,
@@ -37,10 +28,7 @@ CREATE TABLE IF NOT EXISTS stops (
     location_type INTEGER DEFAULT 0,
     parent_station TEXT
 );
--- Add a geometry column for PostGIS spatial queries.
--- Plain ALTER rather than AddGeometryColumn(), which has no IF NOT EXISTS form
--- and aborts on a re-run. Since PostGIS 2.0 geometry_columns is a view over the
--- catalogs, so a typed column registers itself and needs no separate call.
+-- Plain ALTER, because AddGeometryColumn() has no IF NOT EXISTS form.
 ALTER TABLE stops ADD COLUMN IF NOT EXISTS geom geometry(Point, 4326);
 
 CREATE TABLE IF NOT EXISTS trips (
@@ -80,9 +68,7 @@ CREATE TABLE IF NOT EXISTS calendar_dates (
     PRIMARY KEY (service_id, date)
 );
 
--- ============================================
--- REAL-TIME TABLE (your scraper writes here)
--- ============================================
+-- Realtime table
 
 CREATE TABLE IF NOT EXISTS stop_events (
     id              BIGSERIAL PRIMARY KEY,
@@ -100,49 +86,21 @@ CREATE TABLE IF NOT EXISTS stop_events (
     recorded_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Deduplication: only keep the latest observation per trip+stop-visit per day.
--- stop_sequence is part of the key because loop/circular routes visit the same
--- stop twice on one trip; keying on stop_id alone silently collapses the second
--- visit into the first. NULLS NOT DISTINCT (PG15+) keeps dedup working on the
--- minority of feed rows that omit stop_sequence, which would otherwise each be
--- treated as unique and accumulate duplicates without bound.
+-- Identity of an observation. stop_sequence is in the key because loop routes
+-- visit a stop twice on one trip; NULLS NOT DISTINCT keeps rows without a
+-- stop_sequence from accumulating.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_stop_events_dedup
     ON stop_events (city, start_date, trip_id, stop_id, stop_sequence)
     NULLS NOT DISTINCT;
 
--- Query indexes — these are the ones you'll benchmark later.
---
--- (city, route_id, recorded_at) was here and was dropped on 2026-11-02. It had
--- been scanned zero times in the database's lifetime: every query that windows
--- on recorded_at also filters by route_id or stop_id, so the planner always
--- preferred route_stop or stop_time. It had bloated to 13 GB meanwhile. Read
--- the note below before adding another index that includes recorded_at.
+-- Query indexes.
 CREATE INDEX IF NOT EXISTS idx_stop_events_stop_time
     ON stop_events (city, stop_id, recorded_at);
 
--- WHY AN INDEX ON recorded_at COSTS MORE THAN ITS OWN SIZE
---
--- The scraper upserts rather than inserts, and a trip is re-observed many times
--- as it runs: measured on 2026-11-02, 34 million inserts against 3.57 billion
--- updates, about 105 per row. recorded_at changes on every one of them, and
--- because recorded_at is indexed postgres cannot do the update in place (HOT) —
--- it must append a new entry to *every* index on the table. Only 3.26% of those
--- updates were HOT. The result was 81 GB of indexes over a 9.6 GB heap, 8.5x.
---
--- VACUUM reclaims the dead heap tuples but never returns index space; only a
--- REINDEX does. So each recorded_at index costs its own bloat plus a share of
--- the write amplification on all the others. Add one only when a query really
--- needs it, then check pg_stat_user_indexes.idx_scan to see if it earned it.
+-- Be sparing with indexes on recorded_at: the scraper upserts and rewrites it on every
+-- poll, so an index on it prevents HOT updates and bloats every index on the
+-- table.
 
--- ============================================
--- LATER: uncomment to make it a TimescaleDB hypertable
--- SELECT create_hypertable('stop_events', 'recorded_at',
---     migrate_data => true,
---     if_not_exists => true
--- );
--- ============================================
-
--- Update stops geometry from lat/lon
 UPDATE stops SET geom = ST_SetSRID(ST_MakePoint(stop_lon, stop_lat), 4326)
 WHERE stop_lat IS NOT NULL AND stop_lon IS NOT NULL;
 

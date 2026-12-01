@@ -1,20 +1,12 @@
--- Migration 005 — transfer candidates (Liu et al.)
+-- Migration 005: transfer candidates (Liu and Miller)
 --
--- Berlin, like the Columbus system Liu studied, uses an unscheduled transfer
--- policy: the static feed does not enumerate transfers, so they have to be
--- discovered geometrically. Liu's rule is any two stops within 100 m, keeping
--- unique route combinations, and where several candidates share a route pair
--- and generating stop, keeping the shortest walk.
---
--- Depends on idx_stops_geog. Without a GIST index on the geography *cast*,
--- the planner falls back to a sequential scan with ST_DWithin as a post-filter
--- and this takes eight minutes instead of under a second.
+-- The static feed does not enumerate transfers, so they are found
+-- geometrically: any two stops within 100 m, unique route combinations,
+-- shortest walk per route pair and generating stop. Depends on idx_stops_geog.
 
 CREATE INDEX IF NOT EXISTS idx_stops_geog ON stops USING GIST ((geom::geography));
 
--- Which routes serve which stops. Small (~57k rows) and reused by every
--- transfer query, so it is worth materialising rather than re-deriving from
--- the 5.7M-row stop_times each time.
+-- Which routes serve which stops.
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_route_stops AS
 SELECT DISTINCT t.route_id, st.stop_id
 FROM stop_times st
@@ -28,18 +20,15 @@ SELECT DISTINCT ON (generating_route_id, receiving_route_id, generating_stop_id)
        generating_route_id, generating_stop_id,
        receiving_route_id,  receiving_stop_id,
        walk_m,
-       -- 1.2 m/s is the conventional pedestrian speed. Same-stop transfers get
-       -- zero walk distance but are not instantaneous in practice; treat this
-       -- as a parameter to vary in the sensitivity analysis rather than truth.
+       -- 1.2 m/s walking speed.
        ROUND(walk_m / 1.2)::int AS walk_seconds
 FROM (
     SELECT ga.route_id AS generating_route_id, a.stop_id AS generating_stop_id,
            gb.route_id AS receiving_route_id,  b.stop_id AS receiving_stop_id,
            ROUND(ST_Distance(a.geom::geography, b.geom::geography)::numeric, 1) AS walk_m
     FROM stops a
-    -- No stop_id inequality: a transfer between two routes at the SAME stop is
-    -- the commonest kind (Liu's "non-walk transfer"), and direction matters,
-    -- so A->B and B->A are both generated as distinct rows.
+    -- No stop_id inequality: same-stop transfers are the commonest kind, and
+    -- A->B and B->A are distinct rows.
     JOIN stops b
       ON ST_DWithin(a.geom::geography, b.geom::geography, 100)
     JOIN mv_route_stops ga ON ga.stop_id = a.stop_id

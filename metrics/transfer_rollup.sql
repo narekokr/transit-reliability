@@ -1,9 +1,5 @@
--- Roll the stored count periods up into transfer_survival, the shape the API
--- reads. Pure aggregation over transfer_counts: no stop_events, no stop_times,
--- no lateral lookups. This is the step that used to cost four hours.
---
--- Built beside the live table and swapped in one transaction, so a request
--- arriving mid-rebuild sees the old version rather than a missing table.
+-- Rolls transfer_counts up into transfer_survival, the table the API reads.
+-- Built beside the live table and swapped in one transaction.
 
 \set window_days 30
 
@@ -19,12 +15,9 @@ SELECT city, generating_route_id, generating_stop_id,
        sum(made)                                                 AS made,
        sum(missed)                                               AS missed,
        round(100.0 * sum(made) / nullif(sum(evaluated), 0), 1)    AS survival_pct,
-       -- Wilson score interval, lower bound, 95 percent -- see metrics/
-       -- wilson.sql for why this one. Ranking on the point estimate rewards a
-       -- thin sample, which is how a night bus pair seen six times outranked
-       -- a line measured all month. The casts are needed: sum() returns
-       -- numeric, the function takes bigint, and round(,1) takes numeric back.
-       -- (Percent signs spelled out: a literal one is read as a parameter.)
+       -- Lower Wilson bound, 95 percent (metrics/wilson.sql), so a thin sample
+       -- does not outrank a well-measured pair. sum() returns numeric, hence
+       -- the casts.
        round((100.0 * wilson_lower(sum(made)::bigint, sum(evaluated)::bigint))::numeric, 1)  AS survival_lo_pct,
        round(sum(penalty_sum_s) / nullif(sum(missed), 0))         AS avg_penalty_s,
        round(sum(slack_sum_s)   / nullif(sum(evaluated), 0))      AS avg_slack_s,

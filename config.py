@@ -1,13 +1,6 @@
 """
-Central configuration, read from the environment.
-
-Every script imports DB_URL from here instead of hardcoding credentials.
-Values come from a .env file beside this module, overridden by real environment
-variables where set, so the VM can supply its own password without editing any
-code.
-
-Deliberately dependency-free: the scrapers run under systemd on a fresh VM and
-adding python-dotenv would be one more thing to install before anything works.
+Central configuration. Values come from a .env file beside this module;
+real environment variables take precedence.
 
     cp .env.example .env     # then edit
 """
@@ -19,10 +12,8 @@ ENV_FILE = os.path.join(_HERE, ".env")
 
 
 def load_env(path=ENV_FILE):
-    """Load KEY=VALUE lines into os.environ without overwriting real env vars.
-
-    A variable already set in the environment always wins, so systemd or a
-    shell export can override the file rather than being silently ignored.
+    """Load KEY=VALUE lines into os.environ without overwriting variables
+    already set.
     """
     if not os.path.exists(path):
         return
@@ -33,7 +24,6 @@ def load_env(path=ENV_FILE):
                 continue
             key, _, value = line.partition("=")
             key, value = key.strip(), value.strip()
-            # tolerate quoted values, which people add out of habit
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             os.environ.setdefault(key, value)
@@ -47,15 +37,14 @@ PGDATABASE = os.environ.get("PGDATABASE", "transitdb")
 PGUSER = os.environ.get("PGUSER", "postgres")
 PGPASSWORD = os.environ.get("PGPASSWORD", "postgres")
 
-# A full libpq connection string wins if given; otherwise it is assembled from
-# the parts above.
+# DATABASE_URL wins if given; otherwise assembled from the parts above.
 DB_URL = os.environ.get("DATABASE_URL") or (
     f"dbname={PGDATABASE} user={PGUSER} password={PGPASSWORD} "
     f"host={PGHOST} port={PGPORT}"
 )
 
-# Contact address sent with every feed request. Both publishers ask for one,
-# and VBB returns 403 without a User-Agent at all.
+# Contact address sent with every feed request; VBB returns 403 without a
+# User-Agent.
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "")
 USER_AGENT = os.environ.get(
     "USER_AGENT",
